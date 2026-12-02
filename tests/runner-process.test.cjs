@@ -1261,13 +1261,18 @@ test('posix: a real leader-less group is reclaimed by the marker sweep', { skip:
   const marker = generatedMarker();
   const markerEnv = { ...process.env, [RUNNER_DESCENDANT_MARKER_ENV]: marker };
   const childFile = path.join(dir, 'child.pid');
-  const leader = spawn('/bin/sh', ['-c', `sleep 60 & echo $! > '${childFile}'; exit 0`], {
-    detached: true, stdio: 'ignore', env: markerEnv
+  const leader = spawn('/bin/sh', ['-c', `sleep 60 & echo $! > '${childFile}'; read release; exit 0`], {
+    detached: true, stdio: ['pipe', 'ignore', 'ignore'], env: markerEnv
   });
   t.after(() => { try { process.kill(leader.pid, 'SIGKILL'); } catch { /* gone */ } });
   await until(() => exists(childFile));
   const childPid = Number(await fs.readFile(childFile, 'utf8'));
   t.after(() => { try { process.kill(childPid, 'SIGKILL'); } catch { /* gone */ } });
+  // Hold the leader until its real creation time is recorded. A fabricated
+  // timestamp cannot exclude older, unreadable CI services during recovery.
+  const startMarker = parseProcStartTime(await fs.readFile(`/proc/${leader.pid}/stat`, 'utf8'));
+  assert.match(startMarker, /^[0-9]+$/);
+  leader.stdin.end('\n');
   // The leader has exited; its group id survives through `sleep` alone.
   await until(() => {
     try { process.kill(leader.pid, 0); return false; } catch { return true; }
@@ -1278,7 +1283,7 @@ test('posix: a real leader-less group is reclaimed by the marker sweep', { skip:
   const recovery = await recoverRunnerProcess({
     platform: 'linux',
     pid: leader.pid,
-    startMarker: '1',
+    startMarker,
     supervisor: { kind: 'posix-process-group', name: String(leader.pid) },
     descendants: markerFor(marker)
   });

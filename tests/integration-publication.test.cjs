@@ -778,7 +778,8 @@ test('a pending entry under a different plain parent directory is untrusted', as
   const next = Buffer.from('pending parent after\n');
   await write(fx.root, 'parent/a.txt', base);
   await seedJournal(fx, [{ path: 'parent/a.txt', state: 'pending', before: entryOf(base), after: entryOf(next) }]);
-  await fs.rm(path.join(fx.root, 'parent'), { recursive: true, force: true });
+  // Retain the original inode so the replacement cannot reuse its identity.
+  await fs.rename(path.join(fx.root, 'parent'), path.join(fx.base, 'original-parent'));
   await write(fx.root, 'parent/a.txt', base);
   const result = await publishIntegration(requestFor(fx, [
     { path: 'parent/a.txt', before: entryOf(base), after: entryOf(next) }

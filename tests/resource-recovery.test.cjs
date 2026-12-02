@@ -1141,7 +1141,9 @@ test('close settles a background publication that is already running before its 
   faults.armed = 1;
   await assert.rejects(owner.drain({ retain: true }), /injected pre-publication drain failure/);
   assert.equal(faults.injected, 1);
-  await publication;
+  // The governor's retry timer is unref'd; this awaited deadline keeps the
+  // test alive until that background publication actually starts.
+  assert.equal((await bounded(publication, 10000)).timeout, undefined, 'the background publication must start');
 
   // Shutdown starts while that publication is in flight. It must SETTLE it before its
   // own final retry/quarantine, so the drained claim is reclaimed by its sample and
@@ -1227,7 +1229,7 @@ test('a settled retained drain is never resurrected by a failing sample of its o
     await assert.rejects(second.drain({ retain: true }), /injected pre-publication drain failure/);
     assert.equal(faults.injected, 2);
     // Both drains are published, and the round's single sample is in flight.
-    await sampling;
+    assert.equal((await bounded(sampling, 10000)).timeout, undefined, 'the background sample must start');
     assert.deepEqual((await readLedger(base)).claims.map(claim => claim.state), ['drained', 'drained']);
 
     // An EXACT quarantine of one of them settles that obligation for good, and the
@@ -3324,7 +3326,7 @@ test('an orderly broker close samples its exact owned store, so no drain fence s
     // No post-close replay: firing the pre-close retry callback samples nothing and
     // publishes nothing, because the obligation was settled and `closing` refuses.
     retry.callback();
-    await new Promise(resolve => { setTimeout(resolve, 30).unref(); });
+    await new Promise(resolve => setTimeout(resolve, 30));
     assert.equal(samples.length, 1, 'the captured pre-close retry never sampled the exact store again');
     const quiet = await readLedger(base);
     assert.equal(quiet.claims.some(claim => claim.state === 'drained'), false);
@@ -3378,7 +3380,7 @@ test('a broker close whose exact store still cannot publish keeps a fail-closed 
   await assert.rejects(fs.access(path.join(storeDir, 'owner.lock')), { code: 'ENOENT' },
     'the store owner lock is released after the shutdown');
   retry.callback();
-  await new Promise(resolve => { setTimeout(resolve, 30).unref(); });
+  await new Promise(resolve => setTimeout(resolve, 30));
   assert.equal((await readLedger(base)).claims.length, 1, 'the captured pre-close retry published nothing after teardown');
 
   // The quarantine is durable and fail-closed: a healthy sample of that exact store
