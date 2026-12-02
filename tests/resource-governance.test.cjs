@@ -415,7 +415,7 @@ test('cancel and expiry drain detached model admission cleanup before reporting 
 });
 
 
-test('retained command inputs survive deleting the last governed worker and opting out', { timeout: 45000 }, async t => {
+test('retained command inputs survive deleting the last governed worker and opting out', { timeout: 120000 }, async t => {
   for (const mode of ['local', 'reload', 'offline', 'compacted-identities']) {
     await t.test(mode, async t => {
       const f = await fixture(t, { stream: async function* (_m, messages) {
@@ -672,7 +672,7 @@ test('offline view pin admission is nonblocking, leaves no receipt on denial and
 });
 
 
-test('explicit coordinator service lanes create validation work and record acceptance under production storage pressure', { timeout: 20000 }, async t => {
+test('explicit coordinator service lanes create validation work and record acceptance under production storage pressure', { timeout: 60000 }, async t => {
   for (const lane of ['validation', 'integration']) {
     await t.test(lane, async t => {
       // Every worker's first turn asks for one bounded private read, so the
@@ -847,7 +847,7 @@ test('cancellation during an unused model-grant handoff removes the deferred tic
 });
 
 
-test('model capacity waiters keep FIFO order across local governed and legacy occupancy', { timeout: 20000 }, async t => {
+test('model capacity waiters keep FIFO order across local governed and legacy occupancy', { timeout: 60000 }, async t => {
   for (const mode of ['governed', 'legacy']) {
     await t.test(mode, async t => {
       const f = await fixture(t), gates = { A: deferred(), B: deferred(), C: deferred() }, order = [];

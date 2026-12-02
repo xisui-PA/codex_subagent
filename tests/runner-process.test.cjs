@@ -727,7 +727,10 @@ test('descendant drain seam: a survivor that never dies is quarantined', { timeo
   assert.ok(elapsed < 20000, `the drain must stay bounded (${elapsed} ms)`);
 });
 
-test('posix: a detached escapee outside the group is drained before the result', { skip: skipPosix, timeout: TEST_TIMEOUT }, async t => {
+// Proving ownership of an escapee requires Linux's environment-only /proc
+// source. Portable POSIX deliberately quarantines ambiguous ps matches; that
+// contract is covered in runner-process-argv-marker.test.cjs.
+test('linux: a detached escapee outside the group is drained before the result', { skip: skipPosixMarkers, timeout: TEST_TIMEOUT }, async t => {
   const dir = await workspace(t);
   await write(dir, 'late.cjs', late);
   await write(dir, 'escapee.cjs', escapee);
@@ -755,7 +758,7 @@ test('posix: a detached escapee outside the group is drained before the result',
   assert.throws(() => process.kill(pid, 0), /ESRCH/, 'the detached escapee must be gone');
 });
 
-test('posix: cancellation also drains a detached escapee', { skip: skipPosix, timeout: TEST_TIMEOUT }, async t => {
+test('linux: cancellation also drains a detached escapee', { skip: skipPosixMarkers, timeout: TEST_TIMEOUT }, async t => {
   const dir = await workspace(t);
   await write(dir, 'late.cjs', late);
   await write(dir, 'escapee.cjs', escapee);

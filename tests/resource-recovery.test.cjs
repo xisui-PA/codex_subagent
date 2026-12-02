@@ -47,8 +47,9 @@ async function bounded(promise, milliseconds = 5000) {
     return await Promise.race([
       promise.then(lease => ({ lease }), error => ({ error })),
       new Promise(resolve => {
+        // Pool polling is intentionally unref'd. This awaited test deadline
+        // must keep Node alive until the promise settles or the bound expires.
         timer = setTimeout(() => resolve({ timeout: true }), milliseconds);
-        timer.unref();
       })
     ]);
   } finally {
@@ -380,6 +381,7 @@ test('a post-drain accounting failure settles the permit as drained, never as an
 
 test('a pre-publication drain failure retains the exact permit through repeated errors and reconciliation', { timeout: 30000 }, async t => {
   const { base, root, storeDir, governor, lifecycle } = await storageFixture(t, 'drain-unpublished');
+  captureRetryTimers(t, governor);
   const storage = require(path.join(buildDir, 'storage'));
 
   // Deterministic fault injection: the atomic publication of a ledger draft that
@@ -464,6 +466,7 @@ test('a pre-publication drain failure retains the exact permit through repeated 
 
 test('shutdown publishes a retained known drain instead of quarantining the completed effect', { timeout: 30000 }, async t => {
   const { base, root, storeDir, config, governor, lifecycle } = await storageFixture(t, 'drain-shutdown');
+  captureRetryTimers(t, governor);
   const storage = require(path.join(buildDir, 'storage'));
   const realAtomicWrite = storage.atomicWrite;
   storage.atomicWrite = async (file, text, mode, beforeRename) => {

@@ -548,7 +548,7 @@
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "clean": "rm -rf dist",
-    "test": "npm run build && npm run build:test && node --test \"tests/*.test.cjs\"",
+    "test": "npm run build && npm run build:test && node --require ./tests/setup.cjs --test \"tests/*.test.cjs\"",
     "build:test": "tsc -p tsconfig.json --outDir .test-build --sourceMap false",
     "vsix": "vsce package",
     "test:host": "npm run build && npm run build:test && node tests/run-host-tests.cjs"

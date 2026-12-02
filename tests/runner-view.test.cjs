@@ -275,7 +275,9 @@ test('import plans one delta for edits, additions, deletions and a directory ren
   // Command side effects: edit, add, delete, rename a whole directory, add binary.
   await fs.writeFile(path.join(target, 'src', 'app.ts'), '\ufeffconst a = 2;\r\n');
   await fs.writeFile(path.join(target, 'src', 'new.ts'), 'export const b = 0;\n');
-  await fs.rm(path.join(target, 'src', 'legacy.ts'));
+  // Keep deleted inodes alive outside the imported tree so Linux cannot reuse
+  // them for a new output and accidentally turn this fixture into a rename.
+  await fs.rename(path.join(target, 'src', 'legacy.ts'), path.join(root, 'deleted-legacy.ts'));
   await fs.rename(path.join(target, 'docs'), path.join(target, 'guides'));
   await fs.writeFile(path.join(target, 'assets', 'new.dat'), Buffer.from([0, 0, 7, 255, 13]));
   await fs.writeFile(path.join(target, 'bin', 'run.sh'), '#!/bin/sh\necho two\n');
@@ -632,8 +634,8 @@ test('content-identical deleted files with mixed modes never choose a mode arbit
 
   // Both content-identical sources disappear; a brand-new file has the same
   // bytes but a different physical identity.
-  await fs.rm(path.join(target, 'aaa-exec.sh'));
-  await fs.rm(path.join(target, 'copy.txt'));
+  await fs.rename(path.join(target, 'aaa-exec.sh'), path.join(root, 'deleted-exec.sh'));
+  await fs.rename(path.join(target, 'copy.txt'), path.join(root, 'deleted-copy.txt'));
   await fs.writeFile(path.join(target, 'fresh.txt'), shared);
 
   const result = await importRunnerView(view, target, async bytes => sha256(bytes), () => undefined, baseline);

@@ -568,10 +568,10 @@ export function parsePotentialMarkedProcessList(
   return found;
 }
 
-function containmentControl(): RunnerDescendantControl {
+function containmentControl(earliestStartMarker?: string): RunnerDescendantControl {
   const overrides = runnerContainmentSeams.control ?? {};
   return {
-    scan: overrides.scan ?? scanMarkedDescendants,
+    scan: overrides.scan ?? (marker => scanMarkedDescendants(marker, earliestStartMarker)),
     confirm: overrides.confirm ?? confirmMarkedDescendant,
     signal: overrides.signal ?? signalMarkedProcess
   };
@@ -609,7 +609,7 @@ function discoveryPlatform(): NodeJS.Platform {
   return runnerContainmentSeams.portable?.platform ?? process.platform;
 }
 
-function scanMarkedDescendants(marker: RunnerDescendantMarker): Promise<RunnerDescendantScan> {
+function scanMarkedDescendants(marker: RunnerDescendantMarker, earliestStartMarker?: string): Promise<RunnerDescendantScan> {
   const platform = discoveryPlatform();
   if (platform === 'win32') {
     return Promise.resolve({
@@ -617,7 +617,7 @@ function scanMarkedDescendants(marker: RunnerDescendantMarker): Promise<RunnerDe
       diagnostic: 'the inherited marker is only discoverable on POSIX; no Windows process was inspected'
     });
   }
-  return platform === 'linux' ? scanLinuxMarkedDescendants(marker) : scanPortableMarkedDescendants(marker);
+  return platform === 'linux' ? scanLinuxMarkedDescendants(marker, earliestStartMarker) : scanPortableMarkedDescendants(marker);
 }
 
 function confirmMarkedDescendant(marker: RunnerDescendantMarker, candidate: MarkedProcessCandidate): Promise<boolean> {
@@ -630,8 +630,8 @@ function confirmMarkedDescendant(marker: RunnerDescendantMarker, candidate: Mark
     : confirmPortableMarkedDescendant();
 }
 
-/** Linux discovery: `/proc/<pid>/environ` for every process of this user. */
-async function scanLinuxMarkedDescendants(target: RunnerDescendantMarker): Promise<RunnerDescendantScan> {
+/** Linux discovery; an unreadable process proven older than this run cannot have inherited its marker. */
+export async function scanLinuxMarkedDescendants(target: RunnerDescendantMarker, earliestStartMarker?: string): Promise<RunnerDescendantScan> {
   let entries: string[];
   try {
     entries = await fs.readdir('/proc');
@@ -669,6 +669,15 @@ async function scanLinuxMarkedDescendants(target: RunnerDescendantMarker): Promi
         // user's identity, so this entry cannot belong to the run.
         continue;
       }
+      if (earliestStartMarker !== undefined && /^[0-9]+$/.test(earliestStartMarker)) {
+        const started = await linuxStartMarker(pid);
+        if (/^[0-9]+$/.test(started) && BigInt(started) < BigInt(earliestStartMarker)) {
+          // CI agents and other non-dumpable services can share our uid but
+          // predate the run. Equal, newer or unknown start times still fail
+          // closed: those processes might carry the inherited marker.
+          continue;
+        }
+      }
       if (unreadable.length < 5) {
         unreadable.push(pid);
       }
@@ -677,7 +686,7 @@ async function scanLinuxMarkedDescendants(target: RunnerDescendantMarker): Promi
     if (!environHasMarker(environ, target.envName, target.marker)) {
       continue;
     }
-    const startMarker = await posixStartMarker(pid);
+    const startMarker = await linuxStartMarker(pid);
     if (startMarker.length === 0) {
       return {
         complete: false, processes: [],
@@ -869,8 +878,10 @@ async function confirmPortableMarkedDescendant(): Promise<boolean> {
  * the process group. Only a complete scan is trusted, the owned set must be
  * empty on two consecutive complete scans, and a pid is re-verified right
  * before it is signalled, so a recycled id is never touched.
+ * An optional Linux creation-time lower bound excludes only unreadable
+ * processes that provably predate the run; unknown or equal times stay unproven.
  */
-export async function drainMarkedDescendants(marker: RunnerDescendantMarker): Promise<RunnerDescendantDrain> {
+export async function drainMarkedDescendants(marker: RunnerDescendantMarker, earliestStartMarker?: string): Promise<RunnerDescendantDrain> {
   // A marker that this runner could not have generated is never used as a
   // discovery key, so no unrelated process can be scanned, matched, or killed.
   const invalid = markerDiagnostic(marker);
@@ -880,7 +891,7 @@ export async function drainMarkedDescendants(marker: RunnerDescendantMarker): Pr
       diagnostic: `refusing to drain descendants: ${invalid}, so no process was inspected; the run must be quarantined`
     };
   }
-  const control = containmentControl();
+  const control = containmentControl(earliestStartMarker);
   const deadline = Date.now() + POSIX_SWEEP_BUDGET_MS;
   const escalateAt = Date.now() + POSIX_TERM_GRACE_MS;
   let known: MarkedProcessCandidate[] = [];
@@ -928,7 +939,8 @@ export async function drainMarkedDescendants(marker: RunnerDescendantMarker): Pr
  */
 async function drainPosixTree(pgid: number, marker: RunnerDescendantMarker): Promise<RunnerDescendantDrain> {
   const groupGone = await terminatePosixGroup(pgid);
-  const sweep = await drainMarkedDescendants(marker);
+  // The live host was born before it generated this run's random marker.
+  const sweep = await drainMarkedDescendants(marker, await posixStartMarker(process.pid));
   if (!sweep.drained) {
     return { drained: false, diagnostic: sweep.diagnostic };
   }
@@ -957,6 +969,10 @@ async function posixStartMarker(pid: number): Promise<string> {
   if (process.platform !== 'linux') {
     return '';
   }
+  return linuxStartMarker(pid);
+}
+
+async function linuxStartMarker(pid: number): Promise<string> {
   try {
     return parseProcStartTime(await fs.readFile(`/proc/${pid}/stat`, 'utf8'));
   } catch {
@@ -1796,7 +1812,7 @@ async function recoverLeaderGoneGroup(
         + ' descendant marker, so owned processes cannot be enumerated; the run stays quarantined'
     };
   }
-  const sweep = await drainMarkedDescendants(marker);
+  const sweep = await drainMarkedDescendants(marker, identity.startMarker);
   if (!sweep.drained) {
     return {
       status: 'uncertain', drained: false,
@@ -1831,7 +1847,7 @@ async function recoverPosixDescendants(
       diagnostic: 'the recorded identity has no descendant marker, so detached descendants cannot be proven gone; the run stays quarantined'
     };
   }
-  const sweep = await drainMarkedDescendants(marker);
+  const sweep = await drainMarkedDescendants(marker, identity.startMarker);
   if (!sweep.drained) {
     return {
       status: 'uncertain', drained: false,

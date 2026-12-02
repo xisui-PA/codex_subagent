@@ -722,7 +722,7 @@ test('an intent under a replaced plain parent directory is never proven applied'
 
   // Replace the pinned parent with a DIFFERENT plain directory holding exactly
   // the approved bytes: identity, not content, decides trust.
-  await fs.rm(path.join(fx.root, 'parent'), { recursive: true, force: true });
+  await fs.rename(path.join(fx.root, 'parent'), path.join(fx.base, 'original-parent'));
   await write(fx.root, 'parent/a.txt', next);
   const result = await publishIntegration(request);
   assert.equal(result.state, 'interrupted');
@@ -1291,13 +1291,13 @@ test('POSIX replacements preserve non-exec bits and refuse special bits', { skip
   await fs.chmod(execTarget, 0o640);
   const executed = await publishIntegration(requestFor(fx, [
     { path: 'exec.sh', before: entryOf(execBase, 0o644), after: entryOf(execNext, 0o755) }
-  ], { contents: { 'exec.sh': execNext } }));
+  ], { contents: { 'exec.sh': execNext }, journalPath: path.join(fx.base, 'store', 'exec.json') }));
   assert.equal(executed.state, 'applied');
   assert.equal((await fs.stat(execTarget)).mode % 0o1000, 0o750, 'only the supported executable bits are added');
 
   const created = await publishIntegration(requestFor(fx, [
     { path: 'created.sh', before: null, after: entryOf(Buffer.from('#!/bin/sh\n'), 0o755) }
-  ], { contents: { 'created.sh': Buffer.from('#!/bin/sh\n') } }));
+  ], { contents: { 'created.sh': Buffer.from('#!/bin/sh\n') }, journalPath: path.join(fx.base, 'store', 'created.json') }));
   assert.equal(created.state, 'applied');
   assert.equal((await fs.stat(path.join(fx.root, 'created.sh'))).mode % 0o1000, 0o755, 'a creation uses the approved mode');
 
@@ -1306,7 +1306,7 @@ test('POSIX replacements preserve non-exec bits and refuse special bits', { skip
   await fs.chmod(specialTarget, 0o1644);
   const refused = await publishIntegration(requestFor(fx, [
     { path: 'special.txt', before: entryOf(specialBase), after: entryOf(next) }
-  ], { contents: { 'special.txt': next } }));
+  ], { contents: { 'special.txt': next }, journalPath: path.join(fx.base, 'store', 'special.json') }));
   assert.equal(refused.state, 'conflict');
   assert.match(refused.conflicts[0].reason, /special permission bits/);
   assert.deepEqual(await fs.readFile(specialTarget), specialBase);
@@ -1337,7 +1337,7 @@ test('POSIX replacements preserve every permission bit of an unchanged executabl
   await fs.chmod(otherExec, 0o711);
   const alsoKept = await publishIntegration(requestFor(fx, [
     { path: 'other.sh', before: entryOf(base, 0o755), after: entryOf(next, 0o755) }
-  ], { contents: { 'other.sh': next } }));
+  ], { contents: { 'other.sh': next }, journalPath: path.join(fx.base, 'store', 'other.json') }));
   assert.equal(alsoKept.state, 'applied');
   assert.equal((await fs.stat(otherExec)).mode % 0o1000, 0o711, '0o711 remains 0o711');
 
@@ -1347,7 +1347,7 @@ test('POSIX replacements preserve every permission bit of an unchanged executabl
   await fs.chmod(cleared, 0o744);
   const narrowed = await publishIntegration(requestFor(fx, [
     { path: 'cleared.sh', before: entryOf(base, 0o755), after: entryOf(next, 0o644) }
-  ], { contents: { 'cleared.sh': next } }));
+  ], { contents: { 'cleared.sh': next }, journalPath: path.join(fx.base, 'store', 'cleared.json') }));
   assert.equal(narrowed.state, 'applied');
   assert.equal((await fs.stat(cleared)).mode % 0o1000, 0o644, 'the approved non-executable class is applied');
 
@@ -1357,7 +1357,7 @@ test('POSIX replacements preserve every permission bit of an unchanged executabl
   await fs.chmod(executed, 0o664);
   const widened = await publishIntegration(requestFor(fx, [
     { path: 'executed.sh', before: entryOf(base, 0o644), after: entryOf(next, 0o755) }
-  ], { contents: { 'executed.sh': next } }));
+  ], { contents: { 'executed.sh': next }, journalPath: path.join(fx.base, 'store', 'executed.json') }));
   assert.equal(widened.state, 'applied');
   assert.equal((await fs.stat(executed)).mode % 0o1000, 0o775, 'the executable bit is added where the slot is readable');
 
@@ -1366,7 +1366,7 @@ test('POSIX replacements preserve every permission bit of an unchanged executabl
   await fs.chmod(special, 0o1644);
   const refused = await publishIntegration(requestFor(fx, [
     { path: 'special-bits.sh', before: entryOf(base), after: entryOf(next) }
-  ], { contents: { 'special-bits.sh': next } }));
+  ], { contents: { 'special-bits.sh': next }, journalPath: path.join(fx.base, 'store', 'special-bits.json') }));
   assert.equal(refused.state, 'conflict');
   assert.match(refused.conflicts[0].reason, /special permission bits/);
   assert.deepEqual(await fs.readFile(special), base, 'the special-bits file is never replaced');
@@ -2366,7 +2366,7 @@ test('recovery removes only a staging entry whose identity, content and link sta
   const clonedPath = path.join(cloned.root, clonedStage);
   await fs.writeFile(clonedPath, next);
   const clonedStat = await fs.lstat(clonedPath, { bigint: true });
-  await fs.rm(clonedPath);
+  await fs.rename(clonedPath, path.join(cloned.base, 'original-stage'));
   await fs.copyFile(clonedTarget, clonedPath);
   await fs.writeFile(clonedPath, next);
   await seedJournal(cloned, [{
@@ -2955,7 +2955,7 @@ test('a staging record under a replaced parent is preserved instead of proved ab
 
   // The pinned parent is replaced by a DIFFERENT plain directory that does not
   // contain the recorded staging name at all: its ENOENT proves nothing.
-  await fs.rm(path.join(fx.root, 'parent'), { recursive: true, force: true });
+  await fs.rename(path.join(fx.root, 'parent'), path.join(fx.base, 'original-parent'));
   await write(fx.root, 'parent/a.txt', base);
   const result = await publishIntegration(requestFor(fx, changes, { contents, minimumJournalRevision: 2 }));
   assert.equal(result.state, 'conflict');
