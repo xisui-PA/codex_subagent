@@ -77,6 +77,8 @@ const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 const MAX_PATH_LENGTH = 8_192;
 const MAX_REGISTRATION_BYTES = 4_096;
 const OWNER_KIND = 'runner-material-owner';
+/** Only in-flight preparations are retained; independent material roots never wait for each other. */
+const materialPreparations = new Map<string, Promise<void>>();
 
 /** Exact identity of one store's material root; the only accepted spelling. */
 export interface RunnerMaterialRegistration {
@@ -426,12 +428,13 @@ export async function assertRunnerMaterialOwnership(registration: RunnerMaterial
 /**
  * Claim the root's owner marker with a single exclusive create.
  *
- * The claim is `wx`, so the marker is published at one instant and an existing
- * file can never be replaced or overwritten: a competing claimant, or a root
- * another store already took, is never renamed over. An existing marker is
- * accepted only when it carries exactly this store's identity; anything else -
+ * The claim is `wx`, so an existing file can never be replaced or overwritten:
+ * a competing claimant, or a root another store already took, is never renamed
+ * over. An existing marker is accepted only when it carries exactly this store's identity; anything else -
  * including a partially written marker left by an interrupted claim, which is
  * never repaired automatically - fails closed for operator inspection.
+ * Same-host preparations are serialized until writing and flushing finish, so
+ * their readers cannot mistake an active claim's empty file for an abandoned one.
  */
 async function claimOwnerMarker(registration: RunnerMaterialRegistration): Promise<void> {
   const markerFile = path.join(registration.root, RUNNER_MATERIAL_OWNER_FILE);
@@ -469,6 +472,23 @@ async function claimOwnerMarker(registration: RunnerMaterialRegistration): Promi
  * registration never leaves a half-owned root behind.
  */
 export async function prepareRunnerMaterialRoot(registration: RunnerMaterialRegistration): Promise<void> {
+  const root = path.resolve(registration.root);
+  const key = process.platform === 'win32' ? root.toLowerCase() : root;
+  const previous = materialPreparations.get(key) ?? Promise.resolve();
+  // A failed preparation still reports its own failure; the next caller must
+  // recheck the durable marker, including any partial bytes that failure left.
+  const preparation = previous.catch(() => undefined).then(() => prepareRunnerMaterialRootOnce(registration));
+  materialPreparations.set(key, preparation);
+  try {
+    await preparation;
+  } finally {
+    if (materialPreparations.get(key) === preparation) {
+      materialPreparations.delete(key);
+    }
+  }
+}
+
+async function prepareRunnerMaterialRootOnce(registration: RunnerMaterialRegistration): Promise<void> {
   const [, app, run, root] = materialRootChain(registration);
   const base = registration.localAppData;
   if (await plainDirectoryState(base) !== 'plain') {

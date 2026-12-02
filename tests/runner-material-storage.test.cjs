@@ -473,6 +473,55 @@ test('an owner marker is claimed exclusively and a foreign or partial marker is 
   await material.assertRunnerMaterialOwnership(registration);
 });
 
+test('a concurrent preparation waits for an in-progress owner marker to finish', { timeout: 10000 }, async t => {
+  const place = await layout(t, 'claim-pending');
+  const registration = {
+    version: 1, store: place.store, storeDigest: material.materialStoreDigest(place.store), localAppData: place.localAppData,
+    root: material.materialRootFor(place.localAppData, place.store), createdAt: ISO
+  };
+  const markerFile = path.join(registration.root, 'owner.json');
+  let started, resume;
+  const writing = new Promise(resolve => { started = resolve; });
+  const gate = new Promise(resolve => { resume = resolve; });
+  const open = fs.open;
+  t.mock.method(fs, 'open', async (file, ...args) => {
+    const handle = await open(file, ...args);
+    if (file === markerFile && args[0] === 'wx') {
+      const writeFile = handle.writeFile.bind(handle);
+      handle.writeFile = async (...writeArgs) => {
+        started();
+        await gate;
+        return writeFile(...writeArgs);
+      };
+    }
+    return handle;
+  });
+
+  const first = material.prepareRunnerMaterialRoot(registration);
+  await writing;
+  assert.equal(await fs.readFile(markerFile, 'utf8'), '', 'the exclusive create is visible before its write');
+  const second = material.prepareRunnerMaterialRoot(registration);
+  const foreignStore = registration.store + '-other';
+  const foreign = material.prepareRunnerMaterialRoot({
+    ...registration, store: foreignStore, storeDigest: material.materialStoreDigest(foreignStore)
+  });
+  let secondSettled = false;
+  const observed = second.finally(() => { secondSettled = true; });
+  const results = Promise.allSettled([first, observed, foreign]);
+  let settled;
+  try {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(secondSettled, false, 'the contender must wait while this host is still writing its marker');
+  } finally {
+    resume();
+    settled = await results;
+  }
+  assert.deepEqual(settled.map(result => result.status), ['fulfilled', 'fulfilled', 'rejected']);
+  assert.equal(settled[2].reason.code, 'runner_material_corrupt', 'a queued foreign owner is still refused');
+  await material.assertRunnerMaterialOwnership(registration);
+  assert.deepEqual(await fs.readdir(registration.root), ['owner.json']);
+});
+
 test('a journal with relative or non-derivable material paths is rejected', async t => {
   const place = await layout(t, 'relative');
   const seed = async lease => {
