@@ -5,7 +5,7 @@ import { acknowledgeMailboxInput, listMailboxInput, sendMailboxInput } from './t
 import { failure, Session, Tool, WorkerError, WorkspaceTools } from './types';
 
 /**
- * Opt-in durable team mail: MCP descriptors and the coordinator/worker adapters.
+ * Configurable, default-enabled durable team mail: MCP descriptors and the coordinator/worker adapters.
  *
  * The mailbox domain (team-mailbox) owns persistence, ordering, message
  * identity and every authorization decision; this module only derives strict
@@ -58,9 +58,9 @@ const descriptions: Record<MailboxToolName, string> = {
   subagent_mailbox_ack: 'Acknowledge one durable message addressed to you in a team you coordinate. Acknowledging never edits, deletes or re-sends the message and never changes the board.'
 };
 
-/** Every mailbox tool is opt-in and record-only; the note keeps that explicit in the catalog. */
-const note = ' Opt-in: requires the machine settings codexSubagent.taskBoard.enabled and codexSubagent.taskBoard.messaging.enabled in User Settings. Mailbox tools store and read durable messages only; they never start, resume, wake or stop a worker, never edit files and never change board records.';
-/** Marks the opt-in boundary and the only accepted actor identity for one call. */
+/** Every mailbox tool is record-only; the note keeps that explicit in the catalog. */
+const note = ' Configurable and enabled by default: the User-only machine settings codexSubagent.taskBoard.enabled and codexSubagent.taskBoard.messaging.enabled can only be turned off by an explicit User Settings disable, and repository settings are ignored. Mailbox tools store and read durable messages only; they never start, resume, wake or stop a worker, never edit files and never change board records.';
+/** Marks the live enablement boundary and the only accepted actor identity for one call. */
 const trusted = 'The caller identity is the trusted ownerId of this MCP call; do not send actor, workerId or team-membership fields.';
 
 export function isMailboxTool(name: string): name is MailboxToolName {

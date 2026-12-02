@@ -54,14 +54,22 @@ const entryOf = (bytes, mode = 0o644) => ({
 const byPath = (left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
 const ordered = changes => [...changes].sort(byPath);
 // Mirrors the module's plan digest (ordered entries + exact decimal directory
-// identities); a mismatch fails closed as a journal conflict.
-const planDigest = (entries, trust) => digest({
-  entries: ordered(entries).map(entry => [entry.path, entry.before, entry.after]),
-  trust: {
-    root: [trust.root.dev, trust.root.ino],
-    parents: Object.keys(trust.parents).sort().map(key => [key, [trust.parents[key].dev, trust.parents[key].ino]])
+// identities); a mismatch fails closed as a journal conflict. The `directories`
+// binding is ADDITIVE: it is only part of the document when a plan creates
+// directories, so a file-only journal keeps its historical digest.
+const planDigest = (entries, trust, directories = []) => {
+  const document = {
+    entries: ordered(entries).map(entry => [entry.path, entry.before, entry.after]),
+    trust: {
+      root: [trust.root.dev, trust.root.ino],
+      parents: Object.keys(trust.parents).sort().map(key => [key, [trust.parents[key].dev, trust.parents[key].ino]])
+    }
+  };
+  if (directories.length > 0) {
+    document.directories = directories.map(directory => directory.path).sort();
   }
-});
+  return digest(document);
+};
 
 async function fixture(t) {
   const base = await fs.mkdtemp(path.join(os.tmpdir(), 'integration-publication-'));
@@ -100,6 +108,8 @@ function requestFor(fx, changes, options = {}) {
     },
     openDocuments: options.openDocuments || (() => []),
     authorize: options.authorize || (() => undefined),
+    // Additive directory creations, forwarded only when the case supplies them.
+    ...(options.directories === undefined ? {} : { directories: options.directories }),
     // Optional recovery contract, forwarded verbatim only when supplied.
     ...(options.requireJournal === undefined ? {} : { requireJournal: options.requireJournal }),
     ...(options.recoveryOnly === undefined ? {} : { recoveryOnly: options.recoveryOnly }),
@@ -127,27 +137,61 @@ async function diskTrust(root, keys) {
 }
 
 /**
+ * Pins an EXPLICIT list of root-relative directories. A planned directory does
+ * not have to exist, so a seeded plan that pins a created parent cannot derive its
+ * identities from a change path.
+ */
+async function dirTrust(root, dirs) {
+  const real = await fs.realpath(root);
+  const rootStat = await fs.lstat(real, { bigint: true });
+  const parents = {};
+  for (const rel of [...dirs].sort()) {
+    const stat = await fs.lstat(path.join(real, ...rel.split('/')), { bigint: true });
+    parents[rel] = { dev: stat.dev.toString(), ino: stat.ino.toString() };
+  }
+  return { root: { dev: rootStat.dev.toString(), ino: rootStat.ino.toString() }, parents };
+}
+
+/** Exact decimal identity of one existing entry, as the journal stores it. */
+async function identityOf(target) {
+  const stat = await fs.lstat(target, { bigint: true });
+  return { dev: stat.dev.toString(), ino: stat.ino.toString() };
+}
+
+/**
  * Seeds the documented durable journal shape to reproduce a crash window. Every
  * row carries the current explicit `stage` field - null when the phase has no
  * staging record - and every stage record carries its own `identity`, null while
  * only the name is pinned. A case that needs an OLDER shape removes the field
  * from the raw JSON after seeding, so this fixture can never hide a refusal.
+ * `directories` and `parents` are ADDITIVE: a seeded journal without directory
+ * rows is exactly the file-only journal every older build wrote.
  */
 async function seedJournal(fx, entries, options = {}) {
   const root = await fs.realpath(fx.root);
   const changes = entries.map(({ path: key, before, after }) => ({ path: key, before, after }));
-  const trust = await diskTrust(root, changes.map(change => change.path));
+  const trust = options.parents
+    ? await dirTrust(root, options.parents)
+    : await diskTrust(root, changes.map(change => change.path));
+  const directories = options.directories || [];
   const journal = {
     schema: 2,
     identity: options.identity || 'candidate-approved',
     root,
-    plan: planDigest(changes, trust),
+    plan: planDigest(changes, trust, directories),
     revision: options.revision === undefined ? 1 : options.revision,
     trust,
     entries: ordered(entries).map(({ path: key, state, before, after, stage }) => ({
       path: key, state, before, after,
       stage: stage === undefined ? null : { ...stage, identity: stage.identity === undefined ? null : stage.identity }
-    }))
+    })),
+    ...(directories.length === 0 ? {} : {
+      directories: directories.map(directory => ({
+        path: directory.path,
+        state: directory.state,
+        identity: directory.identity === undefined ? null : directory.identity
+      }))
+    })
   };
   await fs.writeFile(fx.journalPath, JSON.stringify(journal));
   return journal;
@@ -2950,4 +2994,281 @@ test('an unobservable staging path is unproved and keeps its record', async t =>
   assert.deepEqual(await fs.readFile(target), base, 'nothing is published over the recorded debris');
   assert.deepEqual((await readJournal(fx)).entries[0].stage, stage, 'the record is preserved');
   assert.equal((await readJournal(fx)).revision, 2, 'a refused reconciliation writes no revision');
+});
+
+// ---------------------------------------------------------------------------
+// NEW nested directories. Only an ABSENT -> directory transition is published,
+// before the files it contains, one component per durable row.
+// ---------------------------------------------------------------------------
+
+test('publishes NEW nested directories before the files they contain', async t => {
+  const fx = await fixture(t);
+  const controlBase = Buffer.from('control base\n');
+  const controlNext = Buffer.from('control next\n');
+  const module = Buffer.from('export const value = 1;\r\n');
+  const readme = Buffer.from('deep\n');
+  await write(fx.root, 'control.txt', controlBase);
+  const changes = [
+    { path: 'control.txt', before: entryOf(controlBase), after: entryOf(controlNext) },
+    { path: 'src/new/deep/file.ts', before: null, after: entryOf(module) },
+    { path: 'src/new/deep/README.md', before: null, after: entryOf(readme) }
+  ];
+  const directories = [{ path: 'src' }, { path: 'src/new' }, { path: 'src/new/deep' }];
+  const result = await publishIntegration(requestFor(fx, changes, {
+    contents: { 'control.txt': controlNext, 'src/new/deep/file.ts': module, 'src/new/deep/README.md': readme },
+    directories
+  }));
+  // The ORDINARY FILE control keeps its historical behavior in the same plan.
+  assert.deepEqual(result.conflicts, []);
+  assert.equal(result.state, 'applied');
+  assert.deepEqual(result.applied, [
+    'control.txt', 'src', 'src/new', 'src/new/deep', 'src/new/deep/README.md', 'src/new/deep/file.ts'
+  ]);
+  assert.deepEqual(await fs.readFile(path.join(fx.root, 'src/new/deep/file.ts')), module, 'raw bytes are preserved');
+  assert.deepEqual(await fs.readFile(path.join(fx.root, 'control.txt')), controlNext);
+  const journal = await readJournal(fx);
+  assert.equal(journal.schema, 2, 'the journal shape stays the one current schema');
+  assert.deepEqual(journal.directories.map(row => [row.path, row.state]),
+    [['src', 'applied'], ['src/new', 'applied'], ['src/new/deep', 'applied']]);
+  // Every created directory is pinned by its exact observed identity, and every
+  // created parent is pinned for the contained files.
+  for (const row of journal.directories) {
+    const exact = await identityOf(path.join(fx.root, ...row.path.split('/')));
+    assert.deepEqual(row.identity, exact, `${row.path} keeps its exact identity`);
+    assert.deepEqual(journal.trust.parents[row.path], exact, `${row.path} is pinned for contained files`);
+  }
+  assert.deepEqual(journal.entries.map(entry => entry.state), ['applied', 'applied', 'applied']);
+  assert.deepEqual(await stagingEntries(path.join(fx.root, 'src/new/deep')), [], 'no staging debris is left');
+});
+
+test('a pre-existing or concurrently created directory is never adopted, replaced or removed', async t => {
+  const fx = await fixture(t);
+  const nested = Buffer.from('new file\n');
+  const user = Buffer.from('user content\n');
+  await write(fx.root, 'src/user.txt', user);
+  const changes = [{ path: 'src/file.ts', before: null, after: entryOf(nested) }];
+  const request = minimumJournalRevision => requestFor(fx, changes, {
+    contents: { 'src/file.ts': nested },
+    directories: [{ path: 'src' }],
+    ...(minimumJournalRevision === undefined ? {} : { minimumJournalRevision })
+  });
+  const result = await publishIntegration(request());
+  assert.equal(result.state, 'conflict');
+  assert.deepEqual(result.conflicts.map(conflict => conflict.path), ['src']);
+  assert.match(result.conflicts[0].reason, /already exists/);
+  assert.equal(await exists(path.join(fx.root, 'src/file.ts')), false, 'no contained file starts');
+  assert.deepEqual(await fs.readFile(path.join(fx.root, 'src/user.txt')), user, 'user content is untouched');
+  const journal = await readJournal(fx);
+  assert.deepEqual(journal.directories, [{ path: 'src', state: 'pending', identity: null }],
+    'a refused creation is retryable and records no identity');
+  assert.deepEqual(journal.entries.map(entry => [entry.path, entry.state]), [['src/file.ts', 'pending']]);
+  // A retry is refused the same way and still removes nothing.
+  const again = await publishIntegration(request(journal.revision));
+  assert.equal(again.state, 'conflict');
+  assert.deepEqual(again.conflicts.map(conflict => conflict.path), ['src']);
+  assert.deepEqual(await fs.readFile(path.join(fx.root, 'src/user.txt')), user);
+  assert.equal(await exists(path.join(fx.root, 'src/file.ts')), false);
+});
+
+test('a planned directory under a file or a linked parent is refused', async t => {
+  const fx = await fixture(t);
+  const nested = Buffer.from('nested\n');
+  const asFile = Buffer.from('i am a file\n');
+  await write(fx.root, 'src', asFile);
+  const refused = await publishIntegration(requestFor(fx, [
+    { path: 'src/new/file.ts', before: null, after: entryOf(nested) }
+  ], { contents: { 'src/new/file.ts': nested }, directories: [{ path: 'src/new' }] }));
+  assert.equal(refused.state, 'conflict');
+  assert.deepEqual(refused.conflicts.map(conflict => conflict.path), ['src']);
+  assert.match(refused.conflicts[0].reason, /unsafe directory/);
+  assert.equal(await exists(path.join(fx.root, 'src/new')), false);
+  assert.deepEqual(await fs.readFile(path.join(fx.root, 'src')), asFile, 'the file parent is untouched');
+
+  if (!await canSymlinkDirectory()) {
+    t.diagnostic('directory links are unavailable on this host');
+    return;
+  }
+  const linked = await fixture(t);
+  await fs.mkdir(path.join(linked.root, 'real'));
+  if (!await linkDirectory(path.join(linked.root, 'real'), path.join(linked.root, 'linked'))) {
+    t.diagnostic('directory junction creation was refused on this host');
+    return;
+  }
+  const result = await publishIntegration(requestFor(linked, [
+    { path: 'linked/new/file.ts', before: null, after: entryOf(nested) }
+  ], { contents: { 'linked/new/file.ts': nested }, directories: [{ path: 'linked/new' }] }));
+  assert.equal(result.state, 'conflict');
+  assert.match(result.conflicts[0].reason, /unsafe directory|symbolic link/);
+  assert.equal(await exists(path.join(linked.root, 'real', 'new')), false, 'nothing is created through a link');
+});
+
+test('an unrecorded or unproved directory intent stays interrupted and is never re-created', async t => {
+  const fx = await fixture(t);
+  const nested = Buffer.from('blocked\n');
+  await fs.mkdir(path.join(fx.root, 'src'));
+  const changes = [{ path: 'src/file.ts', before: null, after: entryOf(nested) }];
+  const request = minimumJournalRevision => requestFor(fx, changes, {
+    contents: { 'src/file.ts': nested }, directories: [{ path: 'src/new' }], minimumJournalRevision
+  });
+  // (a) A durable intent that recorded NO identity proves nothing about the mkdir.
+  await seedJournal(fx, [{ path: 'src/file.ts', state: 'pending', before: null, after: entryOf(nested) }],
+    { parents: ['src'], directories: [{ path: 'src/new', state: 'intent', identity: null }], revision: 2 });
+  const first = await publishIntegration(request(2));
+  assert.equal(first.state, 'interrupted');
+  assert.deepEqual(first.conflicts.map(conflict => conflict.path), ['src/new']);
+  assert.equal(await exists(path.join(fx.root, 'src', 'new')), false, 'the mkdir is never re-issued');
+  assert.equal(await exists(path.join(fx.root, 'src/file.ts')), false, 'no contained file starts');
+  const settled = await readJournal(fx);
+  assert.deepEqual(settled.directories, [{ path: 'src/new', state: 'interrupted', identity: null }],
+    'the unproved row is retained, never reissued');
+  // A second identical call does not re-create it either.
+  const second = await publishIntegration(request(settled.revision));
+  assert.equal(second.state, 'interrupted');
+  assert.equal(await exists(path.join(fx.root, 'src', 'new')), false);
+
+  // (b) A recorded identity that is not this directory is equally unproved.
+  const other = await fixture(t);
+  await fs.mkdir(path.join(other.root, 'src'));
+  const crashLeft = path.join(other.root, 'src', 'new');
+  await fs.mkdir(crashLeft);
+  // A well-formed identity that provably is not this directory: the same inode
+  // number under a different device.
+  const actual = await identityOf(crashLeft);
+  const stale = { dev: (BigInt(actual.dev) + 1n).toString(), ino: actual.ino };
+  await seedJournal(other, [{ path: 'src/file.ts', state: 'pending', before: null, after: entryOf(nested) }], {
+    parents: ['src'],
+    directories: [{ path: 'src/new', state: 'intent', identity: stale }],
+    revision: 2
+  });
+  const third = await publishIntegration(requestFor(other, changes, {
+    contents: { 'src/file.ts': nested }, directories: [{ path: 'src/new' }], minimumJournalRevision: 2
+  }));
+  assert.equal(third.state, 'interrupted');
+  assert.deepEqual(third.conflicts.map(conflict => conflict.path), ['src/new']);
+  assert.equal(await exists(crashLeft), true, 'a retained directory is never removed');
+  assert.equal(await exists(path.join(other.root, 'src/file.ts')), false);
+});
+
+test('a durable directory intent with its recorded identity resumes by proof', async t => {
+  const fx = await fixture(t);
+  const nested = Buffer.from('resumed\n');
+  await fs.mkdir(path.join(fx.root, 'src'));
+  const created = path.join(fx.root, 'src', 'new');
+  await fs.mkdir(created);
+  const identity = await identityOf(created);
+  await seedJournal(fx, [{ path: 'src/new/file.ts', state: 'pending', before: null, after: entryOf(nested) }], {
+    parents: ['src'], directories: [{ path: 'src/new', state: 'intent', identity }], revision: 3
+  });
+  const result = await publishIntegration(requestFor(fx, [
+    { path: 'src/new/file.ts', before: null, after: entryOf(nested) }
+  ], { contents: { 'src/new/file.ts': nested }, directories: [{ path: 'src/new' }], minimumJournalRevision: 3 }));
+  assert.deepEqual(result.conflicts, []);
+  assert.equal(result.state, 'applied');
+  assert.deepEqual(result.applied, ['src/new', 'src/new/file.ts']);
+  assert.deepEqual(await fs.readFile(path.join(created, 'file.ts')), nested);
+  const journal = await readJournal(fx);
+  assert.deepEqual(journal.directories, [{ path: 'src/new', state: 'applied', identity }],
+    'the proved directory keeps the exact identity it was proved with');
+  assert.deepEqual(journal.trust.parents['src/new'], identity, 'the proved directory is pinned for its files');
+});
+
+test('an exact replay never overwrites a later user edit and a replaced directory is refused', async t => {
+  const fx = await fixture(t);
+  const nested = Buffer.from('v1\n');
+  await fs.mkdir(path.join(fx.root, 'src'));
+  const request = () => requestFor(fx, [{ path: 'src/new/file.ts', before: null, after: entryOf(nested) }],
+    { contents: { 'src/new/file.ts': nested }, directories: [{ path: 'src/new' }] });
+  assert.equal((await publishIntegration(request())).state, 'applied');
+  const user = Buffer.from('later user edit\n');
+  await fs.writeFile(path.join(fx.root, 'src', 'new', 'file.ts'), user);
+  const replay = await publishIntegration(request());
+  assert.equal(replay.state, 'applied');
+  assert.deepEqual(await fs.readFile(path.join(fx.root, 'src', 'new', 'file.ts')), user,
+    'an exact replay never overwrites a later user edit');
+  assert.equal(await exists(path.join(fx.root, 'src', 'new')), true);
+
+  // A user-created REPLACEMENT of a created directory is a different identity and
+  // is refused, so nothing is published into it and their content survives.
+  const other = await fixture(t);
+  const guarded = Buffer.from('guarded\n');
+  await fs.mkdir(path.join(other.root, 'src'));
+  const created = path.join(other.root, 'src', 'new');
+  await fs.mkdir(created);
+  const recorded = await identityOf(created);
+  await seedJournal(other, [{ path: 'src/new/file.ts', state: 'pending', before: null, after: entryOf(guarded) }], {
+    parents: ['src', 'src/new'], directories: [{ path: 'src/new', state: 'applied', identity: recorded }], revision: 2
+  });
+  // Replace it with a DIFFERENT directory (renamed into place, so the identity is
+  // provably not the recorded one) holding the user's own file.
+  const moved = path.join(other.root, 'src', 'moved');
+  await fs.mkdir(moved);
+  await fs.rmdir(created);
+  await fs.rename(moved, created);
+  const userFile = Buffer.from('mine\n');
+  await fs.writeFile(path.join(created, 'user.txt'), userFile);
+  const result = await publishIntegration(requestFor(other, [
+    { path: 'src/new/file.ts', before: null, after: entryOf(guarded) }
+  ], { contents: { 'src/new/file.ts': guarded }, directories: [{ path: 'src/new' }], minimumJournalRevision: 2 }));
+  assert.equal(result.state, 'conflict');
+  assert.match(result.conflicts[0].reason, /no longer the same directory|unsafe directory/);
+  assert.equal(await exists(path.join(created, 'file.ts')), false);
+  assert.deepEqual(await fs.readFile(path.join(created, 'user.txt')), userFile, 'user content is never removed');
+});
+
+test('a journal that describes different directory creations or omits an identity is refused', async t => {
+  const fx = await fixture(t);
+  const nested = Buffer.from('x\n');
+  await fs.mkdir(path.join(fx.root, 'src'));
+  await seedJournal(fx, [{ path: 'src/file.ts', state: 'pending', before: null, after: entryOf(nested) }],
+    { parents: ['src'], directories: [{ path: 'src/other', state: 'pending' }], revision: 1 });
+  const result = await publishIntegration(requestFor(fx, [
+    { path: 'src/file.ts', before: null, after: entryOf(nested) }
+  ], { contents: { 'src/file.ts': nested }, directories: [{ path: 'src/new' }], minimumJournalRevision: 1 }));
+  assert.equal(result.state, 'conflict');
+  assert.match(result.conflicts[0].reason, /journal conflict: the publication journal describes different directory creations/);
+  assert.equal(await exists(path.join(fx.root, 'src', 'new')), false, 'nothing is created from a mismatched journal');
+  assert.equal(await exists(path.join(fx.root, 'src', 'file.ts')), false);
+
+  // The identity field is explicit in the one current shape; a row that strips it
+  // is refused before any effect, exactly like a stripped stage field.
+  const stripped = await fixture(t);
+  await fs.mkdir(path.join(stripped.root, 'src'));
+  await seedJournal(stripped, [{ path: 'src/file.ts', state: 'pending', before: null, after: entryOf(nested) }],
+    { parents: ['src'], directories: [{ path: 'src/new', state: 'pending' }], revision: 1 });
+  const raw = await readJournal(stripped);
+  delete raw.directories[0].identity;
+  await fs.writeFile(stripped.journalPath, JSON.stringify(raw));
+  const refused = await publishIntegration(requestFor(stripped, [
+    { path: 'src/file.ts', before: null, after: entryOf(nested) }
+  ], { contents: { 'src/file.ts': nested }, directories: [{ path: 'src/new' }], minimumJournalRevision: 1 }));
+  assert.equal(refused.state, 'conflict');
+  assert.match(refused.conflicts[0].reason, /journal conflict: the publication journal directory entry for "src\/new" omits its identity field/);
+  assert.equal(await exists(path.join(stripped.root, 'src', 'new')), false);
+});
+
+
+
+test('known editor captures require exact saved bytes and closed editors before publication', async t => {
+  const fx = await fixture(t);
+  const { publicationPlan } = require(path.join(buildDir, 'isolated-view-host'));
+  const { publicationApplicability } = require(path.join(buildDir, 'publication-preview'));
+  const saved = Buffer.from('captured café text\n', 'utf8');
+  const next = Buffer.from('worker result\n');
+  const target = await write(fx.root, 'captured.txt', Buffer.from('older disk text'));
+  const base = { entries: { 'captured.txt': { type: 'file', ...entryOf(saved) } }, editorPaths: ['captured.txt'] };
+  const plan = publicationPlan(base, { tree: { entries: { 'captured.txt': { type: 'file', ...entryOf(next) } } } });
+  assert.deepEqual(plan.conflicts, []);
+  const request = documents => requestFor(fx, plan.changes, { contents: { 'captured.txt': next }, openDocuments: () => documents });
+  assert.equal((await publicationApplicability(fx.root, plan, [], () => {})).canApply, false);
+  assert.equal((await publishIntegration(request([]))).state, 'conflict');
+  await fs.writeFile(target, Buffer.from(saved.toString('utf8'), 'latin1'));
+  assert.equal((await publishIntegration(request([]))).state, 'conflict', 'an encoding change cannot silently match the captured UTF-8 base');
+  await fs.writeFile(target, saved);
+  const open = [{ path: target, text: saved.toString('utf8'), version: 1 }];
+  const held = await publicationApplicability(fx.root, plan, open, () => {});
+  assert.equal(held.canApply, false); assert.match(held.conflicts[0].reason, /close/);
+  assert.equal((await publishIntegration(request(open))).state, 'conflict');
+  assert.equal((await publicationApplicability(fx.root, plan, [], () => {})).canApply, true);
+  assert.equal((await publishIntegration(request([]))).state, 'applied');
+  assert.deepEqual(await fs.readFile(target), next);
 });

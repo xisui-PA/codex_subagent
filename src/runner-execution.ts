@@ -331,6 +331,18 @@ export interface RunnerExecutionOptions {
    */
   readonly environment?: () => NodeJS.ProcessEnv;
   readonly processRunner?: (input: RunnerProcessInput) => Promise<RunnerProcessResult>;
+  /**
+   * Short per-user material root for the physical lease directories. The host
+   * enables it on Windows with an absolute LOCALAPPDATA; absent (or non-Windows,
+   * or no usable base) keeps the legacy in-store layout, and a persisted
+   * registration always wins over this value.
+   */
+  readonly material?: {
+    /** Exact SessionStore directory the registration is bound to. */
+    readonly store: string;
+    /** Absolute per-user base; the pool canonicalizes and verifies it. */
+    readonly localAppData?: string;
+  };
 }
 
 interface NormalizedInput {
@@ -582,7 +594,16 @@ export class RunnerExecution {
       admission: options.admission,
       capacity: options.capacity ?? RUNNER_EXECUTION_DEFAULTS.capacity,
       maxQueue: options.maxQueue ?? RUNNER_EXECUTION_DEFAULTS.maxQueue,
-      ...(options.closeTimeoutMs === undefined ? {} : { closeTimeoutMs: options.closeTimeoutMs })
+      ...(options.closeTimeoutMs === undefined ? {} : { closeTimeoutMs: options.closeTimeoutMs }),
+      ...(options.material === undefined ? {} : {
+        material: {
+          store: options.material.store,
+          ...(options.material.localAppData === undefined ? {} : { localAppData: options.material.localAppData }),
+          // The registration is a store write: sequence it exactly like every
+          // other store mutation when the host provides that seam.
+          ...(options.withStorageWrite === undefined ? {} : { withStorageWrite: options.withStorageWrite })
+        }
+      })
     });
     this.results = new RunnerResults(path.join(this.directory, RESULTS_DIRECTORY), this.logicalRoot, { withStorageWrite: options.withStorageWrite });
   }

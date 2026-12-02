@@ -1,10 +1,13 @@
-# Governed isolated workers (opt-in)
+# Governed isolated workers
 
-Enable `codexSubagent.resources.enabled`, `taskBoard.enabled` and
-`isolatedViews.enabled` in **User Settings**. Physical commands additionally
+`codexSubagent.resources.enabled`, `taskBoard.enabled` and
+`isolatedViews.enabled` are User Settings flags enabled by default; turn one off
+explicitly to stop that capability. Physical commands additionally
 require `isolatedViews.runners.enabled`, workspace-write permission, an enabled
-exact model allowing writes/shell, and command approval. No repository setting
-can enable these features or widen their budgets. Legacy `subagent_spawn`
+exact model allowing writes/shell, and command approval; approval is never
+inherited. No repository setting
+can change these features or widen their budgets, and nothing here dispatches,
+accepts or applies automatically. Ordinary standalone `subagent_spawn`
 continues starting an ordinary worker immediately, with its original history,
 permissions, idempotency, model selection, cancellation and drain behavior. The
 coordinator and worker protocol built on these surfaces is
@@ -108,11 +111,11 @@ All settings below use the `codexSubagent.resources.` prefix and User scope.
 
 | Setting | Default | Scope |
 | --- | --- | --- |
-| `enabled` | `false` | Enables governed startup/execution for this host |
+| `enabled` | `true` | Enables governed startup/execution for this host; disable it explicitly in User Settings |
 | `modelCapacity` | 8 (2–128) | Simultaneous governed inference requests, all models/roots |
 | `runnableCapacity` | 16 (2–256) | Governed inference and non-runner tool effects |
 | `runnerCapacity` | 4 (2–64) | Governed physical runner reservations, including quarantine |
-| `storageBytes` | 8 GiB (64 MiB–1 TiB) | Conservative retained-store bytes plus admission reservations |
+| `storageMB` | 8192 (64–1048576) | User-facing conservative retained-store MB plus admission reservations, 1,048,576 bytes per MB (64 MiB–1 TiB). Internal APIs, evidence and accounting remain in bytes |
 | `serviceReserve` | 1 (fixed) | Model/runnable/runner headroom for validation/integration |
 
 `models[exactId].numSessions` keeps its owning canonical-root **session store**
@@ -196,8 +199,7 @@ measurements quarantine the store for fresh governed admission and report a
 diagnostic while ordinary legacy execution continues. An unused, opted-out
 legacy store creates no aggregate resource namespace and performs no aggregate
 ledger reads or lock acquisitions, even if another workspace's ledger is corrupt
-or locked. The opt-in bit is read on its own, so a malformed numeric limit fails
-only the governed request that needs it and cannot block legacy work while
+or locked. The enabled flag is read on its own, so a malformed numeric limit failsonly the governed request that needs it and cannot block legacy work while
 governance is disabled. Participation is identified by local `resource-store.json` and its
 adjacent namespace marker, each bounded to 32 KiB. Pending registration is
 published locally before the global store record and confirmed before effects;
@@ -282,7 +284,14 @@ policy and reclamation diagnostics. A request larger than its retained-storage
 allowance fails with `storage_exhausted` and reports bytes and remedies.
 
 Storage scans include metadata, payloads, histories and archives without
-following links. Git-backed snapshots are additionally charged by retained
+following links. A store with a registered Windows runner material root also
+charges that external root, through the same conservative walker and shared
+entry budget, so a lean in-store tree cannot hide materialized runner bytes.
+Registration and owner marker identity are validated before any byte is
+charged: a malformed, unreadable, foreign or linked root fails the sample
+closed, and an absent registered root charges zero without ever proving that a
+runner lease drained. Quarantined or retained material trees stay charged until
+an authorized cleanup actually removes them. Git-backed snapshots are additionally charged by retained
 manifest bytes, so moving payloads to a common Git object store is not free.
 Production retains one eighth of storage headroom for service work. A physical
 runner reserves 1 GiB; captures reserve 600 MiB; smaller mutations use bounded
@@ -522,7 +531,7 @@ not implement a migration tool.
   session for another assignment. Scheduling never chooses or rewrites tasks.
 - Integration must use the reserved service lane, retain its source artifacts
   and evidence, recheck live base/editor hashes and path protections, and keep
-  acceptance separate from integration. The opt-in workflow that implements
+  acceptance separate from integration. The coordinator workflow that implements
   these decisions is [coordinator integration](integration.md).
 - Opt-in [team mail](team-mailbox.md) delivers durable events to a running
   worker and acknowledges them explicitly. Its wait uses `subagent_mailbox_wait`

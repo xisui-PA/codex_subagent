@@ -1096,6 +1096,64 @@ async function seedJournal(poolDirectory, leases) {
   }), 'utf8');
 }
 
+test('a material lease keeps one short physical root through checkpoint, quarantine, cleanup and tombstone collection', async t => {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'runner-pool-material-')));
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  const project = path.join(base, 'project');
+  const store = path.join(base, 'store');
+  const poolDirectory = path.join(store, 'runners');
+  await fs.mkdir(project, { recursive: true });
+  await fs.mkdir(store, { recursive: true });
+  const options = { projectRoot: project, capacity: 1, closeTimeoutMs: 1_000, material: { store, localAppData: base } };
+  const pool = new RunnerPool(poolDirectory, options);
+  await pool.open();
+  t.after(() => pool.close().catch(() => undefined));
+
+  const lease = await pool.acquire(owner('material'));
+  // Directory IS the physical material root for the full, untruncated lease id.
+  assert.equal(path.dirname(path.dirname(lease.directory)), path.join(base, 'codex-subagent', 'run'));
+  assert.match(path.basename(path.dirname(lease.directory)), /^[a-f0-9]{12}$/);
+  assert.equal(lease.directory, path.join(path.dirname(lease.directory), lease.id));
+  assert.equal(lease.sourceDir, path.join(lease.directory, 's'));
+  assert.equal(lease.tempDir, path.join(lease.directory, 't'));
+  assert.equal(lease.id.length, 32);
+  assert.equal(await exists(path.join(poolDirectory, 'slots')), false, 'no in-store lease tree is manufactured');
+
+  await lease.checkpoint({ phase: 'prepared' });
+  await lease.checkpoint({ phase: 'executing', process: { pid: 4242 } });
+  await fs.writeFile(path.join(lease.sourceDir, 'out.txt'), 'payload');
+
+  // An unproven drain quarantines the material tree and keeps its bytes.
+  const released = await lease.release({ drained: false, diagnostic: 'unproven drain' });
+  assert.equal(released.state, 'quarantined');
+  assert.equal(released.deleted, false);
+  assert.equal(await fs.readFile(path.join(lease.sourceDir, 'out.txt'), 'utf8'), 'payload');
+  await pool.close();
+
+  const reopened = new RunnerPool(poolDirectory, options);
+  await reopened.open();
+  t.after(() => reopened.close().catch(() => undefined));
+  const record = reopened.status().leases.find(entry => entry.leaseId === lease.id);
+  assert.equal(record.directory, lease.directory, 'the physical directory survives a reload unchanged');
+  assert.equal(record.materialDirectory, lease.directory);
+  assert.equal(record.state, 'quarantined');
+  assert.ok(reopened.status().unknownEntries.every(entry => !entry.endsWith(lease.id)),
+    'the live record keeps its material child out of the unknown list');
+
+  // Only an explicit proof discards it, and only after the tree is gone.
+  const cleanup = await reopened.cleanup(scopeOf('material'), () => true);
+  assert.deepEqual(cleanup.discarded, [lease.id]);
+  assert.equal(await exists(lease.directory), false);
+
+  // A drained release leaves a tombstone that is collected once its directory is
+  // gone, exactly like a legacy lease.
+  const fresh = await reopened.acquire(owner('material-next'));
+  assert.equal((await fresh.release({ drained: true })).deleted, true);
+  assert.equal(reopened.status().slots[0].state, 'free');
+  assert.equal(await reopened.collectReleased(scopeOf('material-next')), 1);
+  assert.deepEqual(reopened.status().leases, []);
+});
+
 test('a prepared lease that provably never started is cleaned on reload without proof', async t => {
   const { poolDirectory } = await makeStore(t, 'prepared-reload');
   const crashed = new RunnerPool(poolDirectory, { capacity: 1, maxQueue: 0 });
@@ -1915,12 +1973,15 @@ test('cross-root legacy occupancy never reserves aggregate capacity for a blocke
 });
 
 test('an unused opted-out legacy runner scope never touches the shared ledger while retained claims still reconcile', { timeout: 60000 }, async t => {
-  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'runner-pool-optout-'));
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'runner-pool-optout-')));
   t.after(() => fs.rm(base, { recursive: true, force: true }));
   const root = path.join(base, 'project');
   await fs.mkdir(root);
   const config = { ...resourceDefaults, enabled: false };
   const errors = [];
+  // The material base is fixture-owned, so this broker never materializes a
+  // runner tree into the real per-user profile directory.
+  await fs.mkdir(path.join(base, 'la'));
   const broker = new WorkerBroker({
     storage: path.join(base, 'storage'), registry: path.join(base, 'bridges'), roots: [root], identity: 'test',
     provider: { models: async () => [], countTokens: async () => 0, stream: async function* () { yield { type: 'text', text: 'idle' }; } },
@@ -1928,6 +1989,7 @@ test('an unused opted-out legacy runner scope never touches the shared ledger wh
     taskBoardEnabled: () => false, isolatedViewsEnabled: () => true,
     resources: () => config, resourceDirectory: path.join(base, 'resources'),
     runners: () => ({ enabled: true, capacity: 1, maxQueue: 4 }),
+    runnerMaterialBase: () => path.join(base, 'la'),
     files: { canWrite: () => true, allowShell: () => true, approveCommand: async () => true },
     onChange: () => {}, onError: message => errors.push(message)
   });

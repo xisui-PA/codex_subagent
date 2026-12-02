@@ -156,6 +156,31 @@ function makePort(logicalRoot, options) {
 // ---------------------------------------------------------------------------
 
 const SCRIPTS = {
+  // A real deep-tree command: materializes a nested path with components well
+  // under 255 characters whose total length is far beyond 260, round-trips it,
+  // links an outside directory as a NESTED leaf link, and writes a private source
+  // change so the caller can import it.
+  'tools/deep.cjs': [
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    "let dir = path.join(process.cwd(), 'deep');",
+    "for (let index = 0; path.join(dir, 'payload.txt').length < 340; index++) {",
+    "  dir = path.join(dir, 'd' + String(index) + '-' + 'x'.repeat(48));",
+    '}',
+    'fs.mkdirSync(dir, { recursive: true });',
+    "const file = path.join(dir, 'payload.txt');",
+    "fs.writeFileSync(file, 'deep payload\\n');",
+    "const outside = process.env.CODEX_RUNNER_OUTSIDE;",
+    'if (outside) {',
+    "  try { fs.symlinkSync(outside, path.join(process.env.TMP, 'outside-link'), 'junction'); } catch { }",
+    '}',
+    "fs.writeFileSync(path.join(path.resolve(__dirname, '..'), 'src', 'deep.txt'), 'deep import\\n');",
+    'process.stdout.write(JSON.stringify({',
+    '  file, fileLength: file.length, longestComponent: Math.max(...file.split(path.sep).map(part => part.length)),',
+    '  cwd: process.cwd(), tmp: process.env.TMP, readBack: fs.readFileSync(file, "utf8")',
+    '}));',
+    ''
+  ].join('\n'),
   // Reports the bytes it actually sees, plus where it was told to write temp and
   // cache data. `tools/` is skipped so its own hash is not part of the report.
   'tools/report.cjs': [
@@ -272,7 +297,8 @@ async function makeExecution(t, options = {}) {
     ...(options.guard === undefined ? {} : { guard: options.guard }),
     ...(options.environment === undefined ? {} : { environment: options.environment }),
     ...(options.withStorageWrite === undefined ? {} : { withStorageWrite: options.withStorageWrite }),
-    ...(options.processRunner === undefined ? {} : { processRunner: options.processRunner })
+    ...(options.processRunner === undefined ? {} : { processRunner: options.processRunner }),
+    ...(options.material === undefined ? {} : { material: options.material })
   });
   await execution.open();
   t.after(async () => {
@@ -282,6 +308,72 @@ async function makeExecution(t, options = {}) {
 }
 
 const command = script => `node ${script}`;
+
+test('a material runner executes a real deep path, imports and cleans up in the short root', { timeout: TEST_TIMEOUT }, async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'runner-execution-material-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }).catch(() => undefined));
+  const project = path.join(root, 'project');
+  // A globalStorage-style deep store, exactly where the reported failure lived.
+  const store = path.join(root, 'globalStorage', 'xisui-pa.codex-subagent', 'workspaces', 'a'.repeat(32), 'store');
+  const localAppData = path.join(root, 'la');
+  const executionRoot = path.join(store, 'runners');
+  await fs.mkdir(project, { recursive: true });
+  await fs.mkdir(localAppData, { recursive: true });
+  const approvals = [];
+  const outside = path.join(root, 'outside-target');
+  const execution = new RunnerExecution(executionRoot, project, {
+    closeTimeoutMs: 30_000,
+    material: { store, localAppData },
+    environment: () => ({ ...process.env, CODEX_RUNNER_OUTSIDE: outside }),
+    approveCommand: async request => {
+      approvals.push(request);
+      return true;
+    }
+  });
+  t.after(() => execution.close().catch(() => undefined));
+  await fs.mkdir(outside, { recursive: true });
+  await fs.writeFile(path.join(outside, 'keep.txt'), 'keep me');
+  await execution.open();
+  const view = await fixtureView(project);
+
+  const result = await execution.execute(binding, identity, view.port,
+    { command: command('tools/deep.cjs'), timeoutMs: 60_000 }, new AbortController().signal);
+  assert.equal(result.outcome, 'succeeded', JSON.stringify(result).slice(0, 2000));
+
+  // The real child process ran in the registered material source directory, and
+  // its own measured nested path really exceeded the legacy 260-char limit.
+  const report = JSON.parse(result.output);
+  const leaseRoot = approvals[0].executionRoot;
+  assert.equal(approvals[0].cwd, path.join(leaseRoot, 's'));
+  assert.equal(report.cwd, approvals[0].cwd);
+  assert.equal(report.tmp, path.join(leaseRoot, 't'));
+  assert.ok(report.fileLength > 260, `the child wrote and read back a ${report.fileLength}-char path`);
+  assert.ok(report.longestComponent < 255);
+  assert.equal(report.readBack, 'deep payload\n');
+
+  // The lease root stays the short material directory, and the legacy
+  // slots/<slot>/<lease>/source prefix is strictly longer.
+  assert.equal(path.basename(path.dirname(path.dirname(leaseRoot))), 'run');
+  assert.equal(approvals[0].inputVersion.revision, 3);
+  const record = execution.pool.status().leases.find(entry => entry.directory === leaseRoot);
+  assert.ok(record, 'the lease is journaled with its material directory');
+  assert.equal(record.materialRoot, path.dirname(leaseRoot));
+  const legacySource = path.join(executionRoot, 'pool', 'slots', String(record.slot), record.leaseId, 'source');
+  assert.ok(leaseRoot.length + 2 < legacySource.length,
+    `material source ${leaseRoot.length + 2} chars is shorter than legacy source ${legacySource.length} chars`);
+  t.diagnostic(`legacy source ${legacySource.length} chars vs material source ${leaseRoot.length + 2} chars;`
+    + ` child path ${report.fileLength} chars`);
+
+  // The private change was imported, and the release removed the whole material
+  // tree while the nested link's outside target kept its data.
+  assert.equal(view.port.edits.length, 1);
+  assert.ok(Object.keys(view.port.edits[0].changes).includes('src/deep.txt'));
+  assert.ok(Object.keys(view.port.edits[0].changes).some(key => key.startsWith('deep/')),
+    'the real deep file the child created was imported as a private change');
+  assert.equal(await exists(leaseRoot), false, 'the material lease tree was removed on release');
+  assert.equal(await fs.readFile(path.join(outside, 'keep.txt'), 'utf8'), 'keep me');
+  assert.equal(execution.pool.status().leases.every(entry => entry.state === 'released'), true);
+});
 
 test('governed retention requires an atomic input port and never falls back to separate sealing', async t => {
   const { execution, approvals, view } = await makeExecution(t, { processRunner: async () => { throw Error('must not spawn'); } });

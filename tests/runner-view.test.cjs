@@ -513,16 +513,18 @@ test('nested output-named files import while new output-named directories stay i
   await fs.writeFile(path.join(target, 'tools', 'node_modules', 'dep', 'index.js'), 'dependency');
   await fs.mkdir(path.join(target, 'vendor'));
   await fs.writeFile(path.join(target, 'vendor', 'lib.js'), 'vendored output');
+  await fs.mkdir(path.join(target, '.test-build'));
+  await fs.writeFile(path.join(target, '.test-build', 'compiled.js'), 'generated test output');
 
   const result = await importRunnerView(view, target, async bytes => sha256(bytes), () => undefined);
 
   assert.deepEqual(result.added, ['pkg/dist', 'tools/build']);
   assert.deepEqual(result.changedPaths, ['pkg/dist', 'tools/build']);
-  assert.deepEqual(result.ignoredOutputs.map(entry => entry.path).sort(), ['tools/node_modules', 'vendor']);
-  assert.deepEqual(result.ignoredOutputs.map(entry => entry.reason), ['ephemeral-output-directory', 'ephemeral-output-directory']);
+  assert.deepEqual(result.ignoredOutputs.map(entry => entry.path).sort(), ['.test-build', 'tools/node_modules', 'vendor']);
+  assert.equal(result.ignoredOutputs.every(entry => entry.reason === 'ephemeral-output-directory'), true);
   // Ignored output is left untouched on disk and never enters the delta.
   assert.equal(fsSync.existsSync(path.join(target, 'vendor', 'lib.js')), true);
-  assertRoundtrip(view, result.changes, without(await walk(target), ['vendor', 'tools/node_modules']));
+  assertRoundtrip(view, result.changes, without(await walk(target), ['.test-build', 'vendor', 'tools/node_modules']));
 });
 
 test('source edits and new output-named files import in one delta while output directories stay ignored', async t => {

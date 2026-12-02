@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { publicationApplicability } from './publication-preview';
 import { z } from 'zod';
 import { IsolatedViews, WorkerViewPresence } from './isolated-views';
 import type { SnapshotInspection } from './isolated-views';
@@ -18,6 +19,7 @@ import { captureProject } from './project-snapshot';
 import { RunnerExecution } from './runner-execution';
 import type { RunnerCommandResult } from './runner-results';
 import { RUNNER_POOL_MAX_CAPACITY, type RunnerPoolCleanupResult, type RunnerPoolStatus } from './runner-pool';
+import { canonicalMaterialPath, materialLeasePaths, materialRootFor, materialStoreDigest, samePath } from './runner-material-storage';
 import { EvidenceRetention } from './evidence-retention';
 import { digest, SessionStore } from './storage';
 import { Session, Settings, WorkerError, WorkspaceTools } from './types';
@@ -47,7 +49,7 @@ export interface RunnerHostConfig {
   readonly maxQueue: number;
 }
 
-const RUNNER_DEFAULTS: RunnerHostConfig = { enabled: false, capacity: 2, maxQueue: 32 };
+const RUNNER_DEFAULTS: RunnerHostConfig = { enabled: true, capacity: 2, maxQueue: 32 };
 /** Accepted slot bounds; the same numbers package.json advertises. */
 export const RUNNER_CAPACITY_RANGE = { min: 1, max: 8, fallback: 2 } as const;
 export const RUNNER_QUEUE_RANGE = { min: 0, max: 256, fallback: 32 } as const;
@@ -63,7 +65,10 @@ const boundedInteger = (value: unknown, range: { min: number; max: number; fallb
  * Reads the runner settings from a `WorkspaceConfiguration.inspect` surface.
  * Only the User-level `globalValue` counts: a workspace or folder value can
  * never enable execution or widen the resource bounds of a checkout, and an
- * out-of-range value falls back to the documented default.
+ * out-of-range value falls back to the documented default. An ABSENT User
+ * setting means the documented default - runners enabled - so only an explicit
+ * User `false` disables them. A read exception propagates to the caller, which
+ * fails closed.
  */
 export function readRunnerHostConfig(inspect: (key: string) => unknown): RunnerHostConfig {
   const globalValue = (key: string): unknown => {
@@ -71,7 +76,7 @@ export function readRunnerHostConfig(inspect: (key: string) => unknown): RunnerH
     return entry !== null && typeof entry === 'object' ? (entry as { globalValue?: unknown }).globalValue : undefined;
   };
   return {
-    enabled: globalValue('isolatedViews.runners.enabled') === true,
+    enabled: RUNNER_DEFAULTS.enabled && globalValue('isolatedViews.runners.enabled') !== false,
     capacity: boundedInteger(globalValue('isolatedViews.runners.capacity'), RUNNER_CAPACITY_RANGE),
     maxQueue: boundedInteger(globalValue('isolatedViews.runners.maxQueue'), RUNNER_QUEUE_RANGE)
   };
@@ -96,6 +101,8 @@ type RunnerStatusArgs = { ownerId: string; teamId: string; kind: 'leases' | 'que
 /** Plan publication from the CAPTURED original base and the private candidate. */
 interface PublicationPlan {
   changes: PublicationChange[];
+  /** Approved NEW directories, published before the file changes they contain. */
+  directories: { path: string }[];
   conflicts: { path: string; reason: string }[];
 }
 
@@ -140,10 +147,13 @@ function capturedEditorPaths(manifest: SnapshotManifest): ReadonlySet<string> | 
 
 /**
  * Compare the CAPTURED original base with the private candidate, as RAW
- * effective file entries. Only a regular file can be created, replaced or
- * deleted: directories, unsupported/excluded entries, protected configuration
- * directories, case-only aliases and editor-derived provenance are explicit
- * conflicts, so an ambiguous integration is never published.
+ * effective entries. A regular file can be created, replaced or deleted, and a
+ * directory that is ABSENT in the base can be created (it is published before the
+ * file changes it contains). Every other kind transition - a directory removal, a
+ * rename, or a file/directory type change - is an explicit conflict, exactly like
+ * unsupported/excluded entries, protected configuration directories, case-only
+ * aliases and unknown editor provenance, so an ambiguous integration is never
+ * published and an unsupported one never pretends to have succeeded.
  */
 export function publicationPlan(base: SnapshotManifest, candidate: IsolatedViewState): PublicationPlan {
   const baseEntries = base.entries;
@@ -152,6 +162,7 @@ export function publicationPlan(base: SnapshotManifest, candidate: IsolatedViewS
   const keys = [...new Set([...Object.getOwnPropertyNames(baseEntries), ...Object.getOwnPropertyNames(candidateEntries)])].sort();
   const conflicts: { path: string; reason: string }[] = [];
   const pending: PublicationChange[] = [];
+  const pendingDirectories: { path: string }[] = [];
   const changed: string[] = [];
   for (const key of keys) {
     const before = ownEntry(baseEntries, key);
@@ -160,23 +171,36 @@ export function publicationPlan(base: SnapshotManifest, candidate: IsolatedViewS
       continue;
     }
     changed.push(key);
-    if ((before !== undefined && before.type !== 'file') || (after !== undefined && after.type !== 'file')) {
-      const kinds = [before?.type ?? 'absent', after?.type ?? 'absent'].join(' -> ');
-      conflicts.push({ path: key, reason: `unsupported change: only regular files can be published (${kinds}).` });
-      continue;
-    }
     if (key.split('/').some(segment => PUBLICATION_PROTECTED.has(segment.toLowerCase()))) {
       conflicts.push({ path: key, reason: 'protected path: configuration directories are never published.' });
+      continue;
+    }
+    if (before === undefined && after !== undefined && after.type === 'directory') {
+      // A NEW directory. Both sides are unambiguous - absent in the captured base,
+      // a plain directory in the candidate - and it is created before the files it
+      // contains. Provenance is proved exactly like a file creation, so a plan
+      // derived from editor buffers or an unprovable legacy base never creates one.
+      if (editorPaths === undefined) {
+        conflicts.push({ path: key, reason: 'unknown provenance: the captured base records no editor-override set, so raw-disk bytes cannot be proven for this change.' });
+        continue;
+      }
+      pendingDirectories.push({ path: key });
+      continue;
+    }
+    if ((before !== undefined && before.type !== 'file') || (after !== undefined && after.type !== 'file')) {
+      const kinds = [before?.type ?? 'absent', after?.type ?? 'absent'].join(' -> ');
+      conflicts.push({
+        path: key,
+        reason: `unsupported change: only regular files and NEW directories can be published (${kinds}); directory removal, rename and file/directory type changes need ordered empty-directory operations, which are a separate follow-up contract.`
+      });
       continue;
     }
     if (editorPaths === undefined) {
       conflicts.push({ path: key, reason: 'unknown provenance: the captured base records no editor-override set, so raw-disk bytes cannot be proven for this change.' });
       continue;
     }
-    if (editorPaths.has(key)) {
-      conflicts.push({ path: key, reason: 'editor override: this change was captured from an unsaved buffer, not from raw disk.' });
-      continue;
-    }
+    // A known editor capture supplies exact UTF-8 base bytes. The publisher
+    // still requires those exact bytes on disk and every touched editor closed.
     pending.push({ path: key, before: publicationEntry(before), after: publicationEntry(after) });
   }
   // A case-only alias pair in the FINAL namespace cannot be published portably.
@@ -205,6 +229,8 @@ export function publicationPlan(base: SnapshotManifest, candidate: IsolatedViewS
   const aliased = new Set(conflicts.map(conflict => conflict.path));
   return {
     changes: pending.filter(change => !aliased.has(change.path)),
+    // Shallowest first, so a parent directory is always created before its child.
+    directories: pendingDirectories.filter(directory => !aliased.has(directory.path)),
     conflicts
   };
 }
@@ -254,6 +280,13 @@ export class IsolatedViewHost {
       runners?: () => RunnerHostConfig;
       /** Global shell switch, read live; absent means new runners may not run. */
       allowShell?: () => boolean;
+      /**
+       * Internal test seam for the per-user material base; never configurable by a
+       * checkout or an MCP caller. Absent keeps the production rule (Windows and an
+       * absolute LOCALAPPDATA), and returning undefined keeps the legacy layout, so
+       * a fixture can own a temporary base instead of writing into the real profile.
+       */
+      runnerMaterialBase?: () => string | undefined;
       /** Existing five-argument approval callback; the adapter adds runner context. */
       approveCommand?: (command: string, cwd: string, signal: AbortSignal, workspaceRoot: string, context?: CommandApprovalContext) => Promise<boolean>;
       /** Live integration opt-in; absent keeps every coordinator integration action off. */
@@ -407,6 +440,32 @@ export class IsolatedViewHost {
     }
   };
 
+  /**
+   * Short per-user material roots for the physical runner directories, enabled
+   * only on Windows. The base is a local per-user directory, never Temp, and the
+   * pool persists, verifies and reuses the exact registration itself: because the
+   * store is always named, a registration still applies after the environment
+   * changed or lost its usable base, so no existing root is orphaned. Every other
+   * platform - and a Windows profile with no usable base and no registration yet -
+   * keeps the existing in-store layout.
+   */
+  private runnerMaterial(): { store: string; localAppData?: string } | undefined {
+    const injected = this.options.runnerMaterialBase;
+    if (injected !== undefined) {
+      const base = injected();
+      return base === undefined ? undefined : { store: this.store.directory, localAppData: base };
+    }
+    if (process.platform !== 'win32') {
+      return undefined;
+    }
+    const localAppData = process.env.LOCALAPPDATA;
+    const usable = typeof localAppData === 'string' && localAppData.length > 0 && path.isAbsolute(localAppData);
+    // The store is always named so a persisted registration still applies after
+    // the environment changed or lost a usable base; the base is only needed to
+    // create a NEW registration.
+    return { store: this.store.directory, ...(usable ? { localAppData } : {}) };
+  }
+
   /** Runner storage sits beside the session store, never inside the project. */
   private get runnerDirectory(): string {
     return path.join(this.store.directory, 'runners');
@@ -441,7 +500,9 @@ export class IsolatedViewHost {
     this.runnerLifetimeGuard();
     if (!this.openingRunners) {
       const config = this.runnerConfig();
+      const material = this.runnerMaterial();
       const manager = new RunnerExecution(this.runnerDirectory, this.root, {
+        ...(material === undefined ? {} : { material }),
         capacity: config.capacity,
         withStorageWrite: this.options.withStorageWrite,
         admission: this.options.admission,
@@ -811,6 +872,7 @@ export class IsolatedViewHost {
       operationSignal?.throwIfAborted();
       this.commitGuard();
       this.board.assertTeam(args.ownerId, args.teamId);
+      this.assertTeamNotDeleting(args.ownerId, args.teamId);
     };
     guard();
     // Runner observation and reconciliation are answered from the runner store
@@ -930,6 +992,37 @@ export class IsolatedViewHost {
       return viewResponse(await this.withReferences(retained => views.release(isolatedViewSchemas.subagent_view_release.parse(input), guard, id => this.presence(id), retained)));
     }
     return viewResponse(await this.withReferences(retained => views.cleanup(isolatedViewSchemas.subagent_view_cleanup.parse(input), id => this.presence(id), guard, retained)));
+  }
+
+  /** UI reads metadata and immutable seals, never a running overlay's contents. */
+  async workerReview(session: Session, aggregate: { runnerCapacity: number; serviceReserve: number }): Promise<unknown> {
+    if (!session.isolatedView || !session.ownerId) {
+      return undefined;
+    }
+    const config = this.runnerConfig();
+    const capacity = this.runners?.status().pool?.capacity ?? config.capacity;
+    const workCapacity = Math.max(0, Math.min(capacity - (capacity > 1 ? 1 : 0), aggregate.runnerCapacity - aggregate.serviceReserve));
+    const summary = { lane: session.startup?.lane ?? 'legacy isolated', runnerEnabled: config.enabled,
+      capacity, workCapacity, serviceReserve: aggregate.serviceReserve,
+      waitReason: session.waitingReason ?? session.scheduleWait?.kind,
+      waitKey: session.scheduleWait?.key,
+      commandGuidance: 'Each command starts in a fresh materialized directory. Use relative paths; combine dependency setup, build and tests in one command. Dependencies and generated build outputs do not carry over.' };
+    try {
+      const views = await this.open();
+      const review = await views.workerReview(session.isolatedView, { ownerId: session.ownerId, workerId: session.id, workerCreatedAt: session.createdAt });
+      const integration = this.integration ? await this.integration.inspectScope(session.ownerId, session.isolatedView.teamId,
+        attempts => attempts.slice(-5).map(attempt => ({ id: attempt.id, status: attempt.status }))) : [];
+      return { ...summary, ...review, integration };
+    } catch (error) {
+      return { ...summary, unavailable: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  async workerDiff(session: Session, submissionId: string, file: string): Promise<unknown> {
+    if (!session.isolatedView || !session.ownerId) {
+      throw new WorkerError('isolation_unavailable', 'This worker has no private view.');
+    }
+    return (await this.open()).workerDiff(session.isolatedView, { ownerId: session.ownerId, workerId: session.id, workerCreatedAt: session.createdAt }, submissionId, file);
   }
 
   async hasReceipt(name: string, input: unknown): Promise<boolean> {
@@ -1164,6 +1257,35 @@ export class IsolatedViewHost {
   }
 
   /** Refuse new integration work for a team whose record deletion is in flight. */
+  /** Shared by view writes and evidence adoption, including queued mutations. */
+  assertTeamNotDeleting(ownerId: string, teamId: string): void {
+    this.assertNoIntegrationFence(ownerId, teamId);
+  }
+
+  /** Inspection runs while the team's deletion fence prevents new consumers. */
+  async assertTeamResourcesReleased(ownerId: string, teamId: string): Promise<void> {
+    const pins = await this.evidence.scopePins(ownerId, teamId);
+    const directory = path.join(this.store.directory, 'isolated-views');
+    const present = await fs.lstat(directory).then(() => true, error => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return false;
+      }
+      throw error;
+    });
+    let counts = '';
+    if (present) {
+      if (!this.options.enabled()) {
+        throw new WorkerError('feature_disabled', 'Private view storage exists. Enable taskBoard.enabled and isolatedViews.enabled in User Settings, inspect and release this team’s resources, then retry team deletion.');
+      }
+      const status = await (await this.open()).inspect(ownerId, teamId);
+      const resources = { snapshots: status.snapshots.length, overlays: status.overlays.length, submissions: status.submissions.length, pins: status.pins.length, pendingCaptures: status.pendingCaptures.length };
+      counts = Object.entries(resources).filter(([, count]) => count > 0).map(([kind, count]) => kind + '=' + count).join(', ');
+    }
+    if (pins.length || counts) {
+      throw new WorkerError('team_resources_retained', 'Team deletion would remove resource administration authority: ' + [counts, pins.length ? 'evidence pins=' + pins.length : ''].filter(Boolean).join(', ') + '. Before deleting the team, finish/delete its workers and tasks, inspect subagent_view_status, release exact consumers with subagent_view_release and subagent_evidence_retention, then run subagent_view_cleanup. Nothing was released automatically.');
+    }
+  }
+
   private assertNoIntegrationFence(ownerId: string, teamId: string): void {
     if (this.integrationDeleteFences.has(integrationFenceKey(ownerId, teamId))) {
       throw new WorkerError('board_deleting', 'This team is being deleted; no integration attempt was begun or continued. Retry after the deletion finishes.', true);
@@ -1300,7 +1422,28 @@ export class IsolatedViewHost {
       authorize();
       const attempts = await this.openIntegration(authorize);
       authorize();
-      return await attempts.invoke(args, authorize, recoveryError);
+      const result = await attempts.invoke(args, authorize, recoveryError);
+      if (['begin', 'status', 'candidate'].includes(args.action) && result && typeof result === 'object') {
+        const outer = result as { attemptId?: string; controls?: unknown };
+        const summary = (outer.controls ?? result) as { attemptId?: string; derivedSnapshotId?: string; baseSnapshotId?: string; candidate?: { artifact?: IntegrationArtifactRef } };
+        if (outer.attemptId && summary.derivedSnapshotId && summary.baseSnapshotId) {
+          try {
+            const views = await this.open();
+            const scope = { ownerId: args.ownerId, teamId: args.teamId, attemptId: outer.attemptId };
+            const check = (base: SnapshotManifest, candidate: IsolatedViewState) => publicationApplicability(
+              this.root, publicationPlan(base, candidate), this.options.publicationDocuments?.(), authorize
+            );
+            const preview = summary.candidate?.artifact
+              ? await views.withIntegrationCandidate(scope, summary.baseSnapshotId, summary.candidate.artifact, check, authorize)
+              : await views.withIntegrationPreview(scope, summary.derivedSnapshotId, check, authorize);
+            return { ...result, publicationPreflight: preview };
+          } catch (error) {
+            authorize();
+            return { ...result, publicationPreflight: { advisory: true, canApply: false, unavailable: true, reason: error instanceof Error ? error.message.slice(0, 1000) : String(error).slice(0, 1000) } };
+          }
+        }
+      }
+      return result;
     } finally {
       release();
     }
@@ -1453,30 +1596,53 @@ export class IsolatedViewHost {
         throw new WorkerError('evidence_invalid', `Result ${result.id} recorded a different command than this immutable validation step.`);
       }
       // An explicit validation must come from the attempt's own EXACT source
-      // directory: `<pool>/slots/<slot>/<leaseId>/source`. The immutable result
-      // already records that execution directory and the configured pool
-      // directory is its anchor, so the exact canonical shape is proved here
-      // WITHOUT the lease record: a finished lease is released and its tombstone
-      // is collected by normal retention, independently of this retained result.
-      // A temp or output directory of the same lease fails the shape, and a
-      // non-canonical slot spelling (for example '01') is refused too.
-      let expected: string | undefined;
+      // directory. Exactly two spellings can be that directory, and both are
+      // accepted for the SAME full lease id:
+      //   legacy   `<pool>/slots/<slot>/<full leaseId>/source`
+      //   material `<registered root>/<full leaseId>/s`
+      // Each is rederived from authority this host already holds - the pool
+      // directory for the legacy shape and the pool's own resolved material
+      // registration (bound to this store's exact full digest) for the other - so
+      // the proof never depends on the lease record: a finished lease is released
+      // and its tombstone is collected by normal retention, independently of this
+      // retained result. The two shapes COEXIST by design, because a store that
+      // registers a material root keeps validating results its leases produced
+      // before that root existed; a matching legacy result is therefore never
+      // discarded merely because the other allowed shape also exists. There is no
+      // containment test: a temp or output directory of the same lease, another
+      // lease, an invented/foreign root, a truncated lease id or a non-canonical
+      // slot spelling (for example '01') all fail.
+      let accepted = false;
       try {
-        const root = path.resolve(manager.pool.directory);
+        const poolDirectory = path.resolve(manager.pool.directory);
         const actual = path.resolve(result.attempt.executionDirectory);
-        const parts = path.relative(root, actual).split(path.sep);
+        const leaseId = result.attempt.leaseId;
+        const parts = path.relative(poolDirectory, actual).split(path.sep);
         const slot = parts.length === 4 && parts[0] === 'slots' && parts[3] === 'source' ? Number(parts[1]) : NaN;
         if (Number.isSafeInteger(slot) && slot >= 0 && slot < RUNNER_POOL_MAX_CAPACITY
-          && String(slot) === parts[1] && parts[2] === result.attempt.leaseId) {
-          expected = path.join(root, 'slots', String(slot), result.attempt.leaseId, 'source');
+          && String(slot) === parts[1] && parts[2] === leaseId
+          && path.join(poolDirectory, 'slots', String(slot), leaseId, 'source') === actual) {
+          accepted = true;
         }
-        if (expected !== actual) {
-          expected = undefined;
+        const material = manager.pool.materialRegistration();
+        if (!accepted && material !== undefined && /^[0-9a-f]{32}$/.test(leaseId)
+          && material.storeDigest === materialStoreDigest(material.store)
+          && material.root === materialRootFor(material.localAppData, material.store)) {
+          // Identity is canonical: the registration is canonical, so a store reached
+          // through a parent junction/symlink or spelled with another drive-letter
+          // case still names the SAME store, and the registered root must derive
+          // exactly from that registered identity.
+          const [registeredStore, hostStore] = await Promise.all([
+            canonicalMaterialPath(material.store), canonicalMaterialPath(this.store.directory)
+          ]);
+          if (samePath(registeredStore, hostStore)) {
+            accepted = materialLeasePaths(material, leaseId).sourceDir === actual;
+          }
         }
       } catch {
-        expected = undefined;
+        accepted = false;
       }
-      if (expected === undefined) {
+      if (!accepted) {
         throw new WorkerError('evidence_invalid', `Result ${result.id} was not produced from its lease's exact source directory.`);
       }
     }
@@ -1556,6 +1722,10 @@ export class IsolatedViewHost {
         journalPath,
         identity: digest(['integration-publication', scope.attemptId, submission.id, submission.version, submission.uri, baseSnapshotId]),
         changes: plan.changes,
+        // NEW directories first-class: they are published before the file changes
+        // they contain, and only an ABSENT -> directory transition ever reaches
+        // this list (publicationPlan already refused every other kind change).
+        directories: plan.directories,
         read: async key => (await candidate.read(key)).bytes,
         // An absent or malformed enumeration is a hard refusal: an editor buffer
         // that cannot be enumerated must never be treated as "no open editors".

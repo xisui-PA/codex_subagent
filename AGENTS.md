@@ -12,6 +12,21 @@ subagents.
 Check subagent_health and subagent_models before delegation. Review workers'
 changes and test results before reporting completion.
 
+Honor the applicable User-settings `codexSubagent.models` priority order
+and each model's `numSessions`. Check both, not just model availability.
+For new assignments, omit `model` wherever automatic routing is supported,
+so the extension selects the highest-priority eligible model with capacity.
+If the tool requires an explicit ID, apply the same priority and capacity
+rules yourself. Do not spread assignments across lower-priority models while
+a higher-priority eligible model has free capacity.
+
+Pin a model only when the tool requires an explicit ID, an explicit user
+restriction requires it, or continuity of an existing session or faithful
+handoff requires it. Personal preferences or impressions of speed or quality
+do not override configured priority. Explain any other proposed override and
+obtain user approval first. Reuse existing user authorization rather than
+asking again.
+
 Size tasks conservatively using model metadata and observed performance;
 resolve uncertain prerequisites first. Write prompts in normal sentences,
 with one deliverable, allowed files, relevant symbols/interfaces, acceptance
@@ -43,6 +58,26 @@ models merely for slow progress while it is within that timeout.
 Continue bounded polling, renew parent leases, and keep the user
 informed. Intervene earlier only for explicit user direction, a concrete
 failure, or changed task requirements.
+
+Before treating subagent_spawn, subagent_isolated_spawn, subagent_send or
+subagent_resume as dispatched, inspect the transport result, MCP `isError`
+and any structured `error`. A resolved tool call is not proof of acceptance.
+Retain the accepted worker ID and identify the intended new or resumed turn
+ID from the returned worker view. Check that turn in subsequent wait results;
+an earlier turn's output or completion is not completion of the requested work.
+
+After a rejected or failed dispatch, diagnose and recover before waiting for
+that requested work. After an ambiguous response, inspect current state and
+retry only with the original requestId and identical arguments as applicable.
+Use subagent_resume when the worker requires resumption; do not assume send
+restarts a failed, interrupted or cancelled worker. Waiting to observe already
+running work or drain existing effects remains valid, but distinguish that
+purpose from waiting for an unconfirmed assignment.
+
+A successful subagent_send during a running turn queues a later turn; it does
+not interrupt or redirect the current turn. When an authorized intervention
+requires stopping that turn, cancel it, confirm its effects have drained, then
+resume with the correction.
 
 Poll with subagent_wait, omitting timeoutMs to use the derived default of
 max(60s, effective turn timeout in seconds / 10), using the largest interval
@@ -98,9 +133,13 @@ immutable snapshot with a private overlay per worker.
 ### Check capabilities and record the plan
 
 Check the host's tool schemas and the applicable **User Settings**. The flags
-below use the `codexSubagent.` prefix. Repository settings cannot enable them.
+below use the `codexSubagent.` prefix. They are configurable, default **enabled**,
+and experimental; the user may explicitly disable any of them in User Settings.
+Repository settings cannot enable or disable them.
 
 - `taskBoard.enabled` enables team and task records.
+- `taskBoard.messaging.enabled` adds the durable team mail channel over the
+  board.
 - `isolatedViews.enabled` adds snapshots, overlays and sealed submissions
   with the task board enabled.
 - `resources.enabled` adds governed create-bind-start and aggregate
@@ -111,8 +150,13 @@ below use the `codexSubagent.` prefix. Repository settings cannot enable them.
   the board, views and resource governance enabled. Publishing also needs
   runner evidence.
 
-If a required capability is unavailable, identify the blocker before changing
-the workflow. A bound worker must never fall back to live file tools.
+Defaults being enabled never means automatic work: no dispatch, acceptance or
+apply happens on its own, and command approval is never inherited. Ordinary
+standalone `subagent_spawn` stays an ordinary worker. If a required capability
+is unavailable — for example a disabled flag, an unsupported host or platform,
+a host or tool error, a permission or membership denial, or missing model
+write/shell policy — identify the blocker before changing the workflow. A bound
+worker must never fall back to live file tools.
 
 Use a stable `ownerId` per conversation. Retain the canonical or returned
 `workspaceRoot` on subsequent calls and group `subagent_wait` IDs by root.
@@ -295,18 +339,21 @@ verified.
 - Runner liveness is read from lease `state` plus the current summary and stored
   `result.drained`, never from `phase` alone: the phase is a high-water mark that
   only advances, so a released lease may still say `executing`.
-- Candidate refs are append-only board identities: a recorded `{id, version,
-  uri}` cannot be removed, an empty list adds nothing, a later version may extend
-  the same id, and acceptance needs the latest version of every distinct
-  recorded id to pass. So never promise candidate replacement or accept a failed
-  identity to clear the board; keep early checkpoints as sealed refs and progress
-  until you deliberately record one candidate. If failed ids cannot be
-  superseded, leave the task accurately `failed` or `cancelled` with retained
-  histories and open a fresh task for the final review. A board id is not proof
-  of a managed submission id: integration resolution decides that when the
-  attempt matches the exact ref.
-- Leave opt-in flags at their implemented defaults unless the plan needs them,
-  and treat cancellation, reload, `uncertain` attempts, quarantined slots and
+- Candidate refs remain append-only board identities: never remove or rebind a
+  recorded `{id, version, uri}`. Keep early checkpoints as seals and progress
+  until deliberately choosing a candidate. For real rework that produces a new
+  managed seal ID, the coordinator may record `supersedeCandidates` pairs
+  `{previous: Ref, replacement: Ref}` during implementation or review. Both
+  must be exact active latest refs already recorded on that task; workers cannot
+  supersede. Preserve the failed verdict and earlier history, never invent a
+  passing verdict for the old identity. Acceptance requires the latest passing
+  verdict for every active latest candidate; an explicitly superseded ref cannot
+  be selected for integration. A board id alone never proves a managed submission
+  id: integration still resolves the exact ref. If rework cannot satisfy these
+  conditions, leave the task accurately failed or cancel it explicitly.
+- Leave the six parallel feature flags at their default-enabled state unless the
+  user disables one explicitly in User Settings, and treat cancellation, reload,
+  `uncertain` attempts, quarantined slots and
   archive/collection cleanup as explicit recovery decisions rather than automatic
   behaviour.
 - The parallel benchmark and its focused suite live at `benchmarks/README.md`
@@ -315,8 +362,8 @@ verified.
   dated record for this workflow is `docs/parallel-workflow-verification.md`,
   which names its passed checks, artifact hashes and still-pending results. A
   planned check or its absence is never evidence, and the workflow stays
-  experimental and opt-in while its open failure and missing platform checks
-  stand.
+  configurable, default-enabled and experimental while its remaining platform
+  checks are pending.
 
 ## Line endings and exact-text edits
 

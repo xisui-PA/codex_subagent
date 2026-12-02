@@ -8,7 +8,7 @@ export const limits = {
   dependency: 32, blocker: 500, blockers: 16, progress: 4000,
   requestId: 64, reason: 300, refId: 64, refUri: 2048, refLabel: 120,
   members: 32, teams: 64, tasks: 512, candidates: 8, contracts: 8,
-  validations: 16, history: 100, requests: 1000
+  validations: 16, validationHistory: 64, history: 100, requests: 1000
 } as const;
 
 /** Per-record history capacity shared by the durable schema and the trimming writer. */
@@ -39,6 +39,9 @@ export const refSchema = z.object({
 export type Ref = z.infer<typeof refSchema>;
 export type ContractRef = Ref;
 export type ArtifactRef = Ref;
+
+/** Coordinator decisions retain both immutable identities in append-only history. */
+export const candidateSupersessionSchema = z.object({ previous: refSchema, replacement: refSchema }).strict();
 
 /** Validation verdict tied to an exact candidate artifact version. */
 export const validationRefSchema = z.object({
@@ -112,14 +115,42 @@ export const taskSchema = z.object({
   blockers: boundedList(bounded(limits.blocker), limits.blockers),
   state: taskState,
   candidates: boundedList(refSchema, limits.candidates),
+  candidateSupersessions: boundedList(candidateSupersessionSchema, limits.candidates).optional(),
   agreedContracts: boundedList(refSchema, limits.contracts),
   validations: boundedList(validationRefSchema, limits.validations),
+  /**
+   * Archived audit trail, deliberately separate from `validations`: whenever a
+   * transition clears the ACTIVE verdicts, those exact records move here in
+   * their original insertion order. It is optional so records written before
+   * this field stay readable as-is (no migration, no backfilled verdict), and a
+   * verdict here NEVER authorizes acceptance. It is bounded by
+   * `limits.validationHistory`; an overflow refuses the mutation atomically
+   * instead of evicting a historical verdict.
+   */
+  validationHistory: boundedList(validationRefSchema, limits.validationHistory).optional(),
   revision: z.number().int().nonnegative(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
   history: historySchema
 }).strict();
 export type BoardTask = z.infer<typeof taskSchema>;
+
+/** Every archived verdict of one task; an absent optional field means none yet. */
+export const archivedValidations = (task: Pick<BoardTask, 'validationHistory'>): ValidationRef[] => task.validationHistory ?? [];
+
+export const sameCandidateRef = (left: Ref, right: Ref): boolean =>
+  left.id === right.id && left.version === right.version && left.uri === right.uri;
+
+/** Latest version per identity, excluding exact refs explicitly superseded. */
+export function activeCandidateRefs(task: Pick<BoardTask, 'candidates' | 'candidateSupersessions'>): Ref[] {
+  const latest = new Map<string, Ref>();
+  for (const ref of task.candidates) {
+    if (!latest.has(ref.id) || latest.get(ref.id)!.version < ref.version) {
+      latest.set(ref.id, ref);
+    }
+  }
+  return [...latest.values()].filter(ref => !task.candidateSupersessions?.some(link => sameCandidateRef(link.previous, ref)));
+}
 export type TaskDraft = Omit<BoardTask, 'id' | 'revision' | 'createdAt' | 'updatedAt' | 'history'>;
 
 /** One durable idempotency record: fingerprint + ORIGINAL result, committed atomically with the record mutation. */
@@ -197,6 +228,7 @@ export const coordinatorTaskUpdateInput = z.object({
     add: boundedList(refSchema, limits.contracts).optional(),
     remove: boundedList(z.object({ id: z.string().min(1).max(limits.refId), version: z.number().int().positive() }).strict(), limits.contracts).optional()
   }).strict().optional(),
+  supersedeCandidates: boundedList(candidateSupersessionSchema, limits.candidates).optional(),
   validations: boundedList(validationRefSchema, limits.validations).optional(),
   progress: z.string().max(limits.progress).optional(),
   blockers: boundedList(bounded(limits.blocker), limits.blockers).optional(),

@@ -1,4 +1,4 @@
-# Team mailbox (implemented, opt-in)
+# Team mailbox (implemented)
 
 Durable structured messages between one coordinator and the members of one team.
 The mailbox carries records only. A send never dispatches work and never mutates
@@ -8,13 +8,14 @@ record or grants a permission.
 
 ## Enabling
 
-Two User-level (machine) settings gate mail, and both are read live from the
-global value, so a checkout cannot turn it on.
+Two User-level (machine) settings gate mail. Both are read live from the
+global value and enabled by default, so a checkout cannot change them and only
+an explicit User Settings disable turns mail off.
 
-- `codexSubagent.taskBoard.enabled` must be `true`. Mail lives beside the board
+- `codexSubagent.taskBoard.enabled` must stay enabled. Mail lives beside the board
   it belongs to.
 - `codexSubagent.taskBoard.messaging.enabled` is the mail flag and defaults to
-  `false`.
+  `true`.
 
 While the mail flag is off, `subagent_mailbox_send`, `subagent_mailbox_list` and
 `subagent_mailbox_ack` stay visible in MCP discovery, the host refuses every

@@ -606,3 +606,303 @@ test('a ref identity conflict between a historical receipt and the current recor
 });
 
 // END_LIFECYCLE_TESTS
+
+
+test('explicit supersession accepts corrected B without inventing a passing verdict for A', async t => {
+  const fx = await fixture(t);
+  const board = fx.board;
+  const team = await board.createTeam(coordinator, { requestId: 'sup-team', name: 'Rework', description: '' });
+  const initial = await driveToValidating(board, team.id, 'sup');
+  const update = (requestId, input) => board.updateTask(coordinator, {
+    taskId: initial.id, expectedRevision: board.getTask(coordinator, initial.id).revision, requestId, ...input
+  });
+  const previous = { id: 'a1', version: 1, uri: 'mem:a1/1' };
+  const replacement = { id: 'b1', version: 1, uri: 'mem:b1/1' };
+  await update('sup-fail', { validations: [{ artifactId: 'a1', candidateVersion: 1, outcome: 'failed', at: FIXED_AT }] });
+  await update('sup-rework', { state: 'in_progress' });
+  await update('sup-submit', { state: 'submitted', candidates: [replacement] });
+  await update('sup-review', { state: 'validating' });
+  await update('sup-pass', { validations: [{ artifactId: 'b1', candidateVersion: 1, outcome: 'passed', at: FIXED_AT }] });
+  await assert.rejects(update('sup-accept-too-soon', { state: 'accepted' }), error => error.code === 'acceptance_invalid');
+  const decision = { supersedeCandidates: [{ previous, replacement }] };
+  const before = board.getTask(coordinator, initial.id);
+  await assert.rejects(update('sup-spoof', { supersedeCandidates: [{ previous: { ...previous, uri: 'spoof' }, replacement }] }),
+    error => error.code === 'candidate_supersession_invalid');
+  assert.equal(board.getTask(coordinator, initial.id).revision, before.revision);
+  const superseded = await update('sup-decide', decision);
+  assert.deepEqual(superseded.candidates, [previous, replacement]);
+  assert.equal(superseded.validations.some(v => v.artifactId === 'a1' && v.outcome === 'passed'), false);
+  // Exact transport replay returns the original revision rather than appending.
+  assert.deepEqual(await board.updateTask(coordinator, { taskId: initial.id, expectedRevision: before.revision, requestId: 'sup-decide', ...decision }), superseded);
+  await assert.rejects(update('sup-cycle', { supersedeCandidates: [{ previous: replacement, replacement: previous }] }),
+    error => error.code === 'candidate_supersession_invalid');
+  await update('sup-accept', { state: 'accepted' });
+  const reopened = await fx.reopen();
+  const accepted = reopened.getTask(coordinator, initial.id);
+  assert.equal(accepted.state, 'accepted');
+  assert.deepEqual(accepted.candidateSupersessions, decision.supersedeCandidates);
+  const { activeCandidateRefs, workerTaskUpdateInput } = require('../.test-build/task-board-types');
+  assert.deepEqual(activeCandidateRefs(accepted), [replacement]);
+  assert.equal(workerTaskUpdateInput.safeParse({ taskId: initial.id, expectedRevision: 1, requestId: 'worker-spoof', ...decision }).success, false);
+});
+
+// --- Archived validation history: audit only, never an approval -----------------
+
+const { limits, archivedValidations } = require('../.test-build/task-board-types');
+
+/** Drive a fresh task to validating with one candidate `a1` v1 and the given verdicts. */
+async function validationsOnTask(board, teamId, prefix, verdicts) {
+  const task = await driveToValidating(board, teamId, prefix);
+  let revision = board.getTask(coordinator, task.id).revision;
+  for (const [index, verdict] of verdicts.entries()) {
+    await board.updateTask(coordinator, { requestId: `${prefix}-v${index}`, taskId: task.id, expectedRevision: revision, validations: [verdict] });
+    revision = board.getTask(coordinator, task.id).revision;
+  }
+  return { id: task.id, revision };
+}
+
+test('failed -> ready archives the exact verdicts in insertion order and survives reload', async t => {
+  const fx = await fixture(t);
+  const board = fx.board;
+  const team = await board.createTeam(coordinator, { requestId: 'fh-team', name: 'FailedHistory', description: '' });
+  // Insertion order deliberately differs from the verdict timestamps: the
+  // archive keeps insertion order and never sorts by a caller-provided `at`.
+  const first = { artifactId: 'a1', candidateVersion: 1, outcome: 'passed', note: 'first run', at: '2024-05-02T00:00:00.000Z', resultRef: { id: 'h1', version: 1, uri: 'mem:h1/1', label: 'A' } };
+  const second = { artifactId: 'a1', candidateVersion: 1, outcome: 'failed', note: 'second run', at: '2024-05-01T00:00:00.000Z', resultRef: { id: 'h2', version: 1, uri: 'mem:h2/1' } };
+  const { id } = await validationsOnTask(board, team.id, 'fh', [first, second]);
+  assert.deepEqual(board.getTask(coordinator, id).validationHistory, undefined, 'no archive exists before a rework');
+
+  await assert.rejects(
+    board.updateTask(coordinator, { requestId: 'fh-acc', taskId: id, expectedRevision: 5, state: 'accepted' }),
+    err => err.code === 'acceptance_invalid'
+  );
+  const failed = await board.updateTask(coordinator, { requestId: 'fh-fail', taskId: id, expectedRevision: 5, state: 'failed' });
+  assert.equal(failed.state, 'failed');
+  assert.deepEqual(failed.validations, [first, second], 'failed keeps the active verdicts');
+
+  const bytesBefore = await fs.readFile(fx.file, 'utf8');
+  await assert.rejects(
+    board.updateTask(coordinator, { requestId: 'fh-acc-again', taskId: id, expectedRevision: 6, state: 'accepted' }),
+    err => err.code === 'transition_invalid' && err.message.includes('from failed to accepted')
+  );
+  assert.equal(await fs.readFile(fx.file, 'utf8'), bytesBefore, 'a refused acceptance leaves the durable bytes untouched');
+
+  const ready = await board.updateTask(coordinator, { requestId: 'fh-ready', taskId: id, expectedRevision: 6, state: 'ready' });
+  assert.equal(ready.state, 'ready');
+  assert.deepEqual(ready.validations, [], 'the active verdicts were cleared');
+  assert.deepEqual(ready.validationHistory, [first, second], 'the exact records, notes, times and resultRefs moved to the archive in insertion order');
+
+  const reloaded = await fx.reopen();
+  const view = reloaded.getTask(coordinator, id);
+  assert.equal(view.state, 'ready');
+  assert.deepEqual(view.validationHistory, [first, second], 'the archive survives a reload byte for byte');
+  assert.deepEqual(archivedValidations(view), [first, second]);
+
+  // An archived pass NEVER authorizes acceptance: the task must be re-validated.
+  await reloaded.updateTask(coordinator, { requestId: 'fh-start', taskId: id, expectedRevision: 7, state: 'in_progress' });
+  await reloaded.updateTask(coordinator, { requestId: 'fh-sub', taskId: id, expectedRevision: 8, state: 'submitted' });
+  await reloaded.updateTask(coordinator, { requestId: 'fh-val', taskId: id, expectedRevision: 9, state: 'validating' });
+  const bytesBeforeStale = await fs.readFile(fx.file, 'utf8');
+  let staleError;
+  try {
+    await reloaded.updateTask(coordinator, { requestId: 'fh-stale-acc', taskId: id, expectedRevision: 10, state: 'accepted' });
+    assert.fail('an archived-only pass must not accept');
+  } catch (error) {
+    staleError = error;
+  }
+  assert.equal(staleError.code, 'acceptance_invalid', 'the archived pass never authorizes acceptance');
+  assert.equal(await fs.readFile(fx.file, 'utf8'), bytesBeforeStale, 'a stale archived pass fails closed without a write');
+});
+
+test('a stale archived pass cannot accept a reworked candidate; the same version needs a FRESH verdict', async t => {
+  const fx = await fixture(t);
+  const board = fx.board;
+  const team = await board.createTeam(coordinator, { requestId: 'st-team', name: 'Stale', description: '' });
+  const verdict = { artifactId: 'a1', candidateVersion: 1, outcome: 'passed', at: FIXED_AT, resultRef: { id: 's1', version: 1, uri: 'mem:s1/1' } };
+  const { id } = await validationsOnTask(board, team.id, 'st', [verdict]);
+
+  // Rework the SAME candidate version back through the lifecycle.
+  await board.updateTask(coordinator, { requestId: 'st-back', taskId: id, expectedRevision: 4, state: 'in_progress' });
+  const archived = board.getTask(coordinator, id);
+  assert.deepEqual(archived.validations, []);
+  assert.deepEqual(archived.validationHistory, [verdict]);
+  await board.updateTask(coordinator, { requestId: 'st-sub', taskId: id, expectedRevision: 5, state: 'submitted', candidates: [{ id: 'a1', version: 1, uri: 'mem:a1/1' }] });
+  await board.updateTask(coordinator, { requestId: 'st-val', taskId: id, expectedRevision: 6, state: 'validating' });
+
+  // The archived pass for a1 v1 is not a current verdict, so acceptance fails
+  // and nothing is committed.
+  const before = board.getTask(coordinator, id);
+  const bytesBefore = await fs.readFile(fx.file, 'utf8');
+  await assert.rejects(
+    board.updateTask(coordinator, { requestId: 'st-stale', taskId: id, expectedRevision: before.revision, state: 'accepted' }),
+    err => err.code === 'acceptance_invalid' && /no passed verdict/.test(err.message)
+  );
+  assert.equal(board.getTask(coordinator, id).revision, before.revision);
+  assert.equal(await fs.readFile(fx.file, 'utf8'), bytesBefore);
+  assert.deepEqual(board.getTask(coordinator, id).validationHistory, [verdict], 'the archived pass is untouched by the refusal');
+
+  // A fresh verdict for the SAME candidate version (same resultRef identity) is
+  // recorded as a new CURRENT verdict, and acceptance then succeeds.
+  const fresh = { ...verdict, at: '2024-06-01T00:00:00.000Z', note: 're-verified after rework' };
+  await board.updateTask(coordinator, { requestId: 'st-fresh', taskId: id, expectedRevision: before.revision, validations: [fresh] });
+  const revalidated = board.getTask(coordinator, id);
+  assert.deepEqual(revalidated.validations, [fresh], 'the fresh verdict is active evidence');
+  assert.deepEqual(revalidated.validationHistory, [verdict], 're-validating never rewrites the archive');
+  const accepted = await board.updateTask(coordinator, { requestId: 'st-acc', taskId: id, expectedRevision: revalidated.revision, state: 'accepted' });
+  assert.equal(accepted.state, 'accepted');
+  const reopened = await fx.reopen();
+  const durable = reopened.getTask(coordinator, id);
+  assert.equal(durable.state, 'accepted');
+  assert.deepEqual(durable.validations, [fresh]);
+  assert.deepEqual(durable.validationHistory, [verdict]);
+});
+
+test('validating -> in_progress archives the verdicts and keeps the report ref identity', async t => {
+  const fx = await fixture(t);
+  const board = fx.board;
+  const team = await board.createTeam(coordinator, { requestId: 'vh-team', name: 'Vh', description: '' });
+  const report = { id: 'v1', version: 1, uri: 'mem:v1/1', label: 'L' };
+  const verdict = { artifactId: 'a1', candidateVersion: 1, outcome: 'failed', note: 'rejected', at: FIXED_AT, resultRef: report };
+  const { id } = await validationsOnTask(board, team.id, 'vh', [verdict]);
+
+  await board.updateTask(coordinator, { requestId: 'vh-back', taskId: id, expectedRevision: 4, state: 'in_progress' });
+  const archivedView = board.getTask(coordinator, id);
+  assert.deepEqual(archivedView.validations, []);
+  assert.deepEqual(archivedView.validationHistory, [verdict]);
+  const bytesBefore = await fs.readFile(fx.file, 'utf8');
+
+  await board.updateTask(coordinator, { requestId: 'vh-sub', taskId: id, expectedRevision: 5, state: 'submitted' });
+  await board.updateTask(coordinator, { requestId: 'vh-val', taskId: id, expectedRevision: 6, state: 'validating' });
+  const before = board.getTask(coordinator, id).revision;
+  const beforeBytes = await fs.readFile(fx.file, 'utf8');
+  // The archived verdict's resultRef identity is immutable: a re-used id/version
+  // with another uri or label is refused atomically.
+  await assert.rejects(
+    board.updateTask(coordinator, { requestId: 'vh-uri', taskId: id, expectedRevision: before, validations: [{ ...verdict, outcome: 'passed', resultRef: { ...report, uri: 'mem:v1/other' } }] }),
+    err => err.code === 'validation_invalid'
+  );
+  await assert.rejects(
+    board.updateTask(coordinator, { requestId: 'vh-label', taskId: id, expectedRevision: before, validations: [{ ...verdict, outcome: 'passed', resultRef: { ...report, label: 'other' } }] }),
+    err => err.code === 'validation_invalid'
+  );
+  assert.equal(await fs.readFile(fx.file, 'utf8'), beforeBytes);
+  // The exact original identity is accepted again for a new current verdict.
+  const same = await board.updateTask(coordinator, { requestId: 'vh-same', taskId: id, expectedRevision: before, validations: [{ ...verdict, outcome: 'passed' }] });
+  assert.deepEqual(same.validations.map(v => v.resultRef), [report]);
+  assert.deepEqual(same.validationHistory, [verdict]);
+  assert.notEqual(await fs.readFile(fx.file, 'utf8'), bytesBefore);
+
+  const reopened = await fx.reopen();
+  const durable = reopened.getTask(coordinator, id);
+  assert.deepEqual(durable.validationHistory, [verdict], 'the archive is durable across reload');
+  assert.equal(reopened.retainedUris().has(report.uri), true, 'the archived report URI stays a retention root');
+});
+
+test('an archived verdict resultRef identity is preserved across rework, reload and receipt rollover', async t => {
+  const fx = await fixture(t);
+  let board = fx.board;
+  const team = await board.createTeam(coordinator, { requestId: 'ar-team', name: 'ArchRet', description: '' });
+  const report = { id: 'ar1', version: 1, uri: 'mem:ar1/1', label: 'audit' };
+  const verdict = { artifactId: 'a1', candidateVersion: 1, outcome: 'passed', note: 'ok', at: FIXED_AT, resultRef: report };
+  const { id } = await validationsOnTask(board, team.id, 'ar', [verdict]);
+  await board.updateTask(coordinator, { requestId: 'ar-back', taskId: id, expectedRevision: 4, state: 'in_progress' });
+  assert.deepEqual(board.getTask(coordinator, id).validationHistory, [verdict]);
+  assert.equal(board.retainedUris().has(report.uri), true, 'the archived report is a live retention root');
+
+  const rollover = await board.rolloverReceipts('co-1', 0);
+  assert.equal(rollover.epoch, 1);
+  board = await fx.reopen();
+  const durable = board.getTask(coordinator, id);
+  assert.deepEqual(durable.validationHistory, [verdict], 'rollover never re-binds an archived resultRef');
+  assert.equal(board.retainedUris().has(report.uri), true, 'the archived report stays retained after rollover');
+
+  // The archived receipt named the original uri; a different uri for the same
+  // id/version is refused even now that the active list is empty.
+  await board.updateTask(coordinator, { requestId: 'e1:ar-sub', taskId: id, expectedRevision: durable.revision, state: 'submitted' });
+  await board.updateTask(coordinator, { requestId: 'e1:ar-val', taskId: id, expectedRevision: durable.revision + 1, state: 'validating' });
+  await assert.rejects(
+    board.updateTask(coordinator, { requestId: 'e1:ar-rebind', taskId: id, expectedRevision: durable.revision + 2, validations: [{ ...verdict, resultRef: { ...report, uri: 'mem:ar1/other' } }] }),
+    err => err.code === 'validation_invalid'
+  );
+  assert.deepEqual(board.getTask(coordinator, id).validationHistory, [verdict]);
+});
+
+test('an archive overflow refuses the rework atomically: no revision, bytes or receipt change', async t => {
+  const fx = await fixture(t);
+  const board = fx.board;
+  const team = await board.createTeam(coordinator, { requestId: 'ov-team', name: 'Overflow', description: '' });
+  const verdict = index => ({ artifactId: 'a1', candidateVersion: 1, outcome: index % 2 ? 'failed' : 'passed', at: FIXED_AT, resultRef: { id: `ov${index}`, version: 1, uri: `mem:ov${index}/1` } });
+  const first = Array.from({ length: limits.validations }, (_, index) => verdict(index));
+  const { id } = await validationsOnTask(board, team.id, 'ov', first.slice(0, 1));
+  // Fill the remaining 15 of the active bound in ONE update, then archive them.
+  await board.updateTask(coordinator, { requestId: 'ov-fill', taskId: id, expectedRevision: 4, validations: first.slice(1) });
+  await board.updateTask(coordinator, { requestId: 'ov-back1', taskId: id, expectedRevision: 5, state: 'in_progress' });
+  let view = board.getTask(coordinator, id);
+  assert.deepEqual(view.validationHistory, first);
+  assert.equal(view.validationHistory.length, limits.validationHistory - 48);
+
+  // Build the archive up to exactly the bound, 16 verdicts per round.
+  let round = 0;
+  while (board.getTask(coordinator, id).validationHistory.length < limits.validationHistory) {
+    round += 1;
+    const cycle = [
+      () => board.updateTask(coordinator, { requestId: `ov-s${round}`, taskId: id, expectedRevision: board.getTask(coordinator, id).revision, state: 'submitted' }),
+      () => board.updateTask(coordinator, { requestId: `ov-v${round}`, taskId: id, expectedRevision: board.getTask(coordinator, id).revision, state: 'validating' }),
+      () => board.updateTask(coordinator, { requestId: `ov-f${round}`, taskId: id, expectedRevision: board.getTask(coordinator, id).revision, validations: Array.from({ length: limits.validations }, (_, index) => verdict(100 * round + index)) }),
+      () => board.updateTask(coordinator, { requestId: `ov-b${round}`, taskId: id, expectedRevision: board.getTask(coordinator, id).revision, state: 'in_progress' })
+    ];
+    for (const step of cycle) {
+      await step();
+    }
+  }
+  view = board.getTask(coordinator, id);
+  assert.equal(view.validationHistory.length, limits.validationHistory, 'the archive is full but nothing was evicted');
+
+  // Fill the active verdicts once more, then attempt one more rework.
+  await board.updateTask(coordinator, { requestId: 'ov-s-last', taskId: id, expectedRevision: view.revision, state: 'submitted' });
+  await board.updateTask(coordinator, { requestId: 'ov-v-last', taskId: id, expectedRevision: view.revision + 1, state: 'validating' });
+  await board.updateTask(coordinator, { requestId: 'ov-f-last', taskId: id, expectedRevision: view.revision + 2, validations: [verdict(999)] });
+  const before = board.getTask(coordinator, id);
+  assert.equal(before.validations.length, 1);
+  const bytesBefore = await fs.readFile(fx.file, 'utf8');
+  const requestsBefore = Object.keys(JSON.parse(bytesBefore).requests).length;
+  let overflowError;
+  try {
+    await board.updateTask(coordinator, { requestId: 'ov-overflow', taskId: id, expectedRevision: before.revision, state: 'in_progress' });
+    assert.fail('an archive overflow must refuse the rework');
+  } catch (error) {
+    overflowError = error;
+  }
+  assert.equal(overflowError.code, 'capacity_exceeded');
+  assert.match(overflowError.message, /archived validations/);
+  assert.match(overflowError.message, /No verdict is evicted/);
+  const after = board.getTask(coordinator, id);
+  assert.equal(after.revision, before.revision, 'a refused rework moves no revision');
+  assert.equal(after.state, 'validating');
+  assert.deepEqual(after.validations, before.validations, 'the active verdicts stay');
+  assert.deepEqual(after.validationHistory, before.validationHistory, 'no archive entry was evicted or added');
+  assert.equal(await fs.readFile(fx.file, 'utf8'), bytesBefore, 'a refused rework leaves the durable bytes identical');
+  assert.equal(Object.keys(JSON.parse(await fs.readFile(fx.file, 'utf8')).requests).length, requestsBefore, 'no receipt was committed');
+  assert.deepEqual(await fs.readdir(fx.boardDir).then(names => names.sort()), ['task-board.json', 'task-board.namespace.json'], 'no receipt/archive file was published');
+
+  // The exact failed request is not recorded, so an unrelated fresh request still
+  // works and the refusal is fully atomic.
+  await board.updateTask(coordinator, { requestId: 'ov-progress', taskId: id, expectedRevision: after.revision, progress: 'still blocked on archive capacity' });
+  const reopened = await fx.reopen();
+  assert.deepEqual(reopened.getTask(coordinator, id).validationHistory, before.validationHistory, 'the full archive reloads unchanged');
+});
+
+test('old current-schema records without validationHistory stay readable and are not backfilled', async t => {
+  const fx = await fixture(t);
+  const board = fx.board;
+  const team = await board.createTeam(coordinator, { requestId: 'lg-team', name: 'Legacy', description: '' });
+  await board.createTask(coordinator, { requestId: 'lg-t0', teamId: team.id, title: 'Legacy task', description: '', assigneeWorkerId: null });
+  const data = JSON.parse(await fs.readFile(fx.file, 'utf8'));
+  assert.equal('validationHistory' in data.tasks[0], false, 'the fixture starts without the optional field');
+  assert.equal(JSON.stringify(data).includes('validationHistory'), false);
+  const reloaded = await fx.reopen();
+  const view = reloaded.getTask(coordinator, data.tasks[0].id);
+  assert.deepEqual(view.validations, []);
+  assert.equal('validationHistory' in view, false, 'reading never invents an archive');
+  assert.equal(await fs.readFile(fx.file, 'utf8'), JSON.stringify(data), 'open()/read never rewrites the legacy record');
+});

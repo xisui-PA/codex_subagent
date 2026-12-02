@@ -9,8 +9,11 @@ const { defaults } = require('../.test-build/engine');
 const { model, until, deferred } = require('./helpers.cjs');
 
 async function fixture(t, opts = {}) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'governance-'));
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'governance-')));
   const root = path.join(dir, 'project'); await fs.mkdir(root); await fs.writeFile(path.join(root, 'a.txt'), 'snapshot');
+  // Every fixture owns a temporary per-user material base, so no test
+  // materializes a runner tree into the real profile directory.
+  await fs.mkdir(path.join(dir, 'la'));
   const state = { config: { ...resourceDefaults, enabled: true, ...opts.config }, requests: [], models: { [model.id]: { numSessions: 4 } }, ...opts.state };
   const provider = { models: async () => [model], countTokens: async () => 10,
     async *stream(selected, messages, tools, signal) {
@@ -23,6 +26,7 @@ async function fixture(t, opts = {}) {
     settings: () => ({ ...defaults, autoCompact: false, retries: 0, models: state.models }),
     taskBoardEnabled: () => true, isolatedViewsEnabled: () => true, resources: () => state.config,
     resourceDirectory: path.join(dir, 'resources'), runners: () => ({ enabled: true, capacity: 1, maxQueue: 8 }),
+    runnerMaterialBase: () => path.join(dir, 'la'),
     files: { canWrite: () => true, allowShell: () => true, approveCommand: async () => true },
     onChange: () => {}, onError: message => { state.errors ??= []; state.errors.push(message); }
   };
@@ -60,15 +64,31 @@ test('legacy runner materialization fences aggregate storage but approval yields
   const gate = deferred(), approval = deferred(), approvalGate = deferred(); let entered = false;
   f.local.isolation.options.approveCommand = async () => { approval.resolve(); await approvalGate.promise; return false; };
   const directory = f.local.store.directory, open = fs.open, other = new ResourceGovernor(() => f.state.config, f.options.resourceDirectory);
+  // The materialized payload is written to the lease's own source directory:
+  // the registered short material root (`<base>/codex-subagent/run/<12hex>/
+  // <leaseId>/s`) or, for a legacy lease, the in-store `runners/...` tree. Both
+  // spellings are matched against the fixture's own exact anchors so the fence
+  // below still observes the real materialization write.
+  const materialRun = path.join(f.dir, 'la', 'codex-subagent', 'run') + path.sep;
+  let materialized;
   fs.open = async (...args) => {
     const handle = await open(...args);
-    if (typeof args[0] === 'string' && args[0].startsWith(path.join(directory, 'runners')) && args[0].endsWith(path.sep + 'payload.txt') && args[1] === 'wx') {
+    const target = args[0];
+    const payload = typeof target === 'string' && target.endsWith(path.sep + 'payload.txt') && args[1] === 'wx'
+      && (target.startsWith(materialRun) || target.startsWith(path.join(directory, 'runners')));
+    if (payload) {
+      materialized = target;
       const write = handle.writeFile.bind(handle); handle.writeFile = async (...values) => { const result = await write(...values); entered = true; await gate.promise; return result; };
     }
     return handle;
   };
   try {
     await f.call('subagent_send', { ownerId: 'parent', id: worker.id, requestId: 'legacy-command', message: 'execute' }); await until(() => entered, 8000);
+    // The fenced write is the real materialization, and it landed in the
+    // fixture's own short material root rather than in the in-store tree.
+    assert.equal(typeof materialized, 'string');
+    assert.equal(materialized.startsWith(materialRun), true, `unexpected material path: ${materialized}`);
+    assert.match(path.basename(path.dirname(path.dirname(path.dirname(materialized)))), /^[a-f0-9]{12}$/);
     const admission = await other.tryAcquire({ key: 'materialization-race', kind: 'storage', root: 'another-root', lane: 'integration', bytes: 52 * 1024 ** 2 });
     assert.equal(admission.granted, false); assert.equal(admission.reason, 'storage');
     assert.ok(await storageUsage(directory) + 52 * 1024 ** 2 > f.state.config.storageBytes);
@@ -1590,10 +1610,20 @@ test('exclusive ledger admission retries Windows lock turnover but never admits 
 
 test('resource configuration is User-only and bounded', () => {
   assert.deepEqual(readResourceConfig(() => ({ workspaceValue: true, workspaceFolderValue: 128 })), resourceDefaults);
+  assert.equal(resourceDefaults.enabled, true, 'the built-in default is enabled');
   assert.equal(readResourceConfig(key => ({ globalValue: key === 'resources.enabled' ? true : undefined })).enabled, true);
   assert.throws(() => readResourceConfig(key => ({ globalValue: key === 'resources.modelCapacity' ? 0 : undefined })));
   const pkg = require('../package.json').contributes.configuration.properties;
-  for (const key of Object.keys(resourceDefaults)) { assert.equal(pkg['codexSubagent.resources.' + key].scope, 'machine'); }
+  // The internal byte ceiling has no user-facing key any more: its user setting
+  // is resources.storageMB, advertised in MB beside the unchanged other limits.
+  for (const key of Object.keys(resourceDefaults).filter(key => key !== 'storageBytes')) {
+    assert.equal(pkg['codexSubagent.resources.' + key].scope, 'machine');
+  }
+  assert.equal(pkg['codexSubagent.resources.storageBytes'], undefined);
+  assert.equal(pkg['codexSubagent.resources.storageMB'].scope, 'machine');
+  // Governance is enabled by default and an absent User setting uses that default.
+  assert.equal(pkg['codexSubagent.resources.enabled'].default, true);
+  assert.equal(readResourceConfig(() => ({ globalValue: undefined })).enabled, true);
 });
 
 test('releasing an absent evidence pin is idempotent and preserves other consumers', async t => {
@@ -2532,7 +2562,7 @@ test('a heartbeat before the first durable intent renews its lease pair and the 
 
 /** A host whose store never opted in: no local registration and no aggregate state. */
 async function optedOut(t, opts = {}) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'opted-out-maintenance-'));
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'opted-out-maintenance-')));
   const root = path.join(dir, 'project'); await fs.mkdir(root);
   const state = { requests: [], models: { [model.id]: { numSessions: 4 } } };
   const provider = { models: async () => [model], countTokens: async () => 10,

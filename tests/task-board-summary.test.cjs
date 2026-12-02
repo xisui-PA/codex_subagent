@@ -234,3 +234,52 @@ test('eight artifact versions show the newest candidate and verdict with honest 
   assert.equal(projected.truncated, true, 'shortened lists are flagged for the UI');
   assert.equal(JSON.stringify(projected).includes('file:///'), false, 'no URI reaches the summary');
 });
+
+test('a full archived audit trail projects ONLY as a bounded count', () => {
+  const validation = index => ({
+    artifactId: 'a'.repeat(64),
+    candidateVersion: index + 1,
+    outcome: index % 2 ? 'failed' : 'passed',
+    note: nasty(500),
+    at: AT,
+    resultRef: { id: 'result-'.padEnd(64, 'x'), version: index + 1, uri: `file:///${'u'.repeat(2040)}`, label: 'l'.repeat(120) }
+  });
+  const source = {
+    ...maximalTask(11, hex(1)),
+    validations: Array.from({ length: 16 }, (_, index) => validation(index)),
+    validationHistory: Array.from({ length: 64 }, (_, index) => validation(index))
+  };
+  const before = JSON.stringify(source);
+  const summary = summarizeBoard({ workspaceRoot: WS, teams: [team(1)], tasks: [source] }).tasks[0];
+
+  assert.equal(summary.validationHistoryCount, 64, 'the archive size is reported');
+  assert.equal(summary.validationsCount, 16, 'active verdicts keep their own count');
+  assert.equal(summary.validations.length, summaryLimits.validations, 'only active verdicts are projected as records');
+  assert.equal(JSON.stringify(summary).includes('validationHistory"'), false, 'no archived verdict record is projected');
+  assert.equal(JSON.stringify(summary).includes('file:///'), false, 'no archived resultRef URI reaches a summary');
+  assert.equal(JSON.stringify(source), before, 'projection never mutates the archived history');
+  assert.deepEqual(Object.keys(summary).filter(key => /validation/.test(key)).sort(), ['validationHistoryCount', 'validations', 'validationsCount']);
+
+  // A legacy record without the optional field reports zero, never an invented count.
+  assert.equal(summarizeBoard({ workspaceRoot: WS, teams: [team(1)], tasks: [task(2)] }).tasks[0].validationHistoryCount, 0);
+});
+
+test('the worst-case envelope still fits the bridge limit when every task carries 64 archived refs', t => {
+  const teams = Array.from({ length: 64 }, (_, index) => maximalTeam(index + 1));
+  // Each task also holds a maximal archived audit trail; the summary must stay
+  // bounded because it projects only the count.
+  const archived = {
+    validationHistory: Array.from({ length: 64 }, (_, index) => ({
+      artifactId: 'a'.repeat(64), candidateVersion: index + 1, outcome: index % 2 ? 'failed' : 'passed',
+      note: nasty(500), at: AT, resultRef: ref(index + 1)
+    }))
+  };
+  const tasks = Array.from({ length: 512 }, (_, index) => ({ ...maximalTask(index + 1, teams[index % teams.length].id), ...archived }));
+  const status = summarizeBoard({ workspaceRoot: WS, teams, tasks });
+  const envelope = envelopeSize(status);
+  t.diagnostic(`512-task envelope with 64 archived verdicts each: ${envelope} chars, limit 8000000`);
+  assert.ok(envelope < 8_000_000, `doubly encoded summary envelope must stay under 8M, was ${envelope}`);
+  assert.ok(envelope < BRIDGE_LIMIT, 'and inside the bridge limit');
+  assert.equal(status.tasks.every(entry => entry.validationHistoryCount === 64), true);
+  assert.equal(JSON.stringify(status).includes('file:///'), false, 'no archived URI survives projection');
+});

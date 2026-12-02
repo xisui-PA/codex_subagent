@@ -87,12 +87,20 @@ test('the advertised tool is one strict union with a root object schema and inte
   // A summary's details object is advertised as a ready-to-send call.
   assert.match(tool.description, /summary\.details/);
   // The integration note names EVERY live prerequisite, including resources,
-  // while every legacy tool keeps the byte-identical original note.
+  // while every legacy tool keeps the same shared note shape.
   assert.match(tool.description, /codexSubagent\.resources\.enabled/);
-  const legacyNote = ' Opt-in: requires User Settings codexSubagent.taskBoard.enabled and codexSubagent.isolatedViews.enabled. Isolated shell execution additionally requires codexSubagent.isolatedViews.runners.enabled and explicit per-command approval.';
+  // Semantic checks replace a copied note literal: the shared note states the
+  // configurable default-enabled, User-only-disable policy and the live shell and
+  // approval prerequisites, and no legacy description still says "Opt-in".
   for (const entry of isolatedViewMcpTools.filter(candidate => candidate.name !== 'subagent_integration')) {
-    assert.ok(entry.description.endsWith(legacyNote), `${entry.name} keeps its original opt-in note`);
-    assert.doesNotMatch(entry.description, /integration\.enabled/);
+    assert.match(entry.description, /enabled by default/i, `${entry.name} states the enabled default`);
+    assert.match(entry.description, /only be turned off by an explicit User Settings disable/i, `${entry.name} keeps the User-only explicit disable`);
+    assert.match(entry.description, /repository settings are ignored/i, `${entry.name} keeps the repository-setting boundary`);
+    assert.match(entry.description, /codexSubagent\.taskBoard\.enabled/, `${entry.name} names the board flag`);
+    assert.match(entry.description, /codexSubagent\.isolatedViews\.enabled/, `${entry.name} names the view flag`);
+    assert.match(entry.description, /codexSubagent\.isolatedViews\.runners\.enabled/, `${entry.name} keeps the runner prerequisite`);
+    assert.match(entry.description, /explicit per-command approval, which is never inherited/i, `${entry.name} keeps the approval boundary`);
+    assert.ok(!/Opt-in/i.test(entry.description), `${entry.name} no longer advertises an opt-in`);
   }
 
   // The bridge treats it as a slow tool and NEVER as an offline/saved fallback.
@@ -181,17 +189,44 @@ test('publication compares raw effective entries against the captured base only'
   assert.equal(aliasPlan.changes.length, 0);
 
   // Provenance: an absent editor-override set is UNKNOWN (old or derived), so a
-  // changed raw path is refused; a listed editor path is refused even when known.
+  // changed raw path is refused; a known editor capture is checked against exact disk bytes at publication.
   const unknown = publicationPlan(manifest({ 'src/a.txt': file('base') }), candidate({ 'src/a.txt': file('changed') }));
   assert.equal(unknown.conflicts.length, 1);
   assert.match(unknown.conflicts[0].reason, /unknown provenance/);
   assert.equal(unknown.changes.length, 0);
   const fromEditor = publicationPlan(manifest({ 'src/a.txt': file('base') }, { editorPaths: ['src/a.txt'] }), candidate({ 'src/a.txt': file('changed') }));
-  assert.equal(fromEditor.conflicts.length, 1);
-  assert.match(fromEditor.conflicts[0].reason, /editor override/);
+  assert.deepEqual(fromEditor.conflicts, []);
+  assert.equal(fromEditor.changes[0].before.hash, hex('base'));
   // An UNCHANGED path is never a conflict, even with unknown provenance.
   const untouched = publicationPlan(manifest({ 'src/a.txt': file('base') }), candidate({ 'src/a.txt': file('base') }));
-  assert.deepEqual(untouched, { changes: [], conflicts: [] });
+  assert.deepEqual(untouched, { changes: [], directories: [], conflicts: [] });
+
+  // A NEW directory is a first-class planned creation, ordered before the files
+  // it contains. Every other kind transition stays an explicit unsupported change,
+  // so a removal, a rename or a type change is never published as a creation.
+  const created = publicationPlan(manifest({ 'a.txt': file('base') }, { editorPaths: [] }),
+    candidate({ 'a.txt': file('base'), src: { type: 'directory' }, 'src/new': { type: 'directory' }, 'src/new/f.ts': file('new') }));
+  assert.deepEqual(created.conflicts, []);
+  assert.deepEqual(created.directories, [{ path: 'src' }, { path: 'src/new' }]);
+  assert.deepEqual(created.changes.map(change => change.path), ['src/new/f.ts']);
+  const removed = publicationPlan(manifest({ src: { type: 'directory' }, 'src/a.txt': file('base') }, { editorPaths: [] }),
+    candidate({ 'src/a.txt': file('base') }));
+  assert.deepEqual(removed.directories, []);
+  assert.deepEqual(removed.changes, [], 'a directory removal starts no file change');
+  assert.equal(removed.conflicts.length, 1);
+  assert.equal(removed.conflicts[0].path, 'src');
+  assert.match(removed.conflicts[0].reason, /unsupported change/);
+  assert.match(removed.conflicts[0].reason, /follow-up contract/);
+  // A creation needs the same proven provenance as a file creation, and a
+  // protected component is refused on a directory path too.
+  const unknownDirectory = publicationPlan(manifest({ 'a.txt': file('base') }),
+    candidate({ 'a.txt': file('base'), lib: { type: 'directory' } }));
+  assert.deepEqual(unknownDirectory.directories, []);
+  assert.match(unknownDirectory.conflicts[0].reason, /unknown provenance/);
+  const protectedDirectory = publicationPlan(manifest({ 'a.txt': file('base') }, { editorPaths: [] }),
+    candidate({ 'a.txt': file('base'), '.git': { type: 'directory' } }));
+  assert.deepEqual(protectedDirectory.directories, []);
+  assert.match(protectedDirectory.conflicts[0].reason, /protected path/);
 });
 
 test('publication planning passes every conflict to the ledger for bounded reporting', () => {

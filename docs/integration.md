@@ -1,4 +1,4 @@
-# Coordinator integration (opt-in)
+# Coordinator integration
 
 `subagent_integration` is one coordinator-only tool with one explicit action
 per call: `begin`, `status`, `details`, `candidate`, `validate`, `accept`,
@@ -12,20 +12,22 @@ described in [parallel workflow](parallel-workflow.md).
 
 ## Enabling
 
-All four settings are User/machine scope and read from the global value, so a
-repository cannot enable them:
+All four settings are User/machine scope, read from the global value, and
+enabled by default; a repository cannot change them and only an explicit User
+Settings disable turns one off:
 
 | Setting (prefix `codexSubagent.`) | Default | Meaning |
 | --- | --- | --- |
-| `taskBoard.enabled` | `false` | Board records and worker board identity |
-| `isolatedViews.enabled` | `false` | Shared snapshots, private overlays and sealed submissions |
-| `resources.enabled` | `false` | Governed create-bind-start, service lanes and aggregate budgets |
-| `isolatedViews.integration.enabled` | `false` | Coordinator integration attempts |
+| `taskBoard.enabled` | `true` | Board records and worker board identity |
+| `isolatedViews.enabled` | `true` | Shared snapshots, private overlays and sealed submissions |
+| `resources.enabled` | `true` | Governed create-bind-start, service lanes and aggregate budgets |
+| `isolatedViews.integration.enabled` | `true` | Coordinator integration attempts |
 
-All four flags gate the tool. While any of them is off, the host refuses every
+All four flags gate the tool. While any of them is explicitly off, the host
+refuses every
 action with `feature_disabled` and changes nothing. Discovery still lists it,
 like the board and view tools. Validation needs physical runner results, so
-isolated runner execution is separately opted in with
+isolated runner execution is separately gated by
 `isolatedViews.runners.enabled`, `workspace-write` permission, an enabled
 model that allows writes and shell, and approval for each exact command. See
 [isolated runner workspaces](runner-workspaces.md).
@@ -416,14 +418,23 @@ Each file then moves through `pending`, `intent`, `applied` or `interrupted`.
 Each file is published with raw bytes, so BOMs, encodings and line endings are
 preserved. A full capture records captured editor override paths in the
 snapshot manifest's `editorPaths` metadata rather than as separate entries. A
-change at one of those paths is a conflict, because the base bytes came from an
-unsaved buffer instead of raw disk, and a captured base without that list has
-unknown provenance, so any change is refused.
+known editor capture can publish after those exact captured UTF-8 bytes have
+been saved to disk and every touched editor has closed. Different saved bytes or
+encodings remain a conflict; recapture and rebase to preserve newer changes.
+A captured base without that list has unknown provenance, so any change is refused.
+`begin`, single-attempt `status` and `candidate` responses include an advisory
+`publicationPreflight` before combined validation. It reports current disk/editor
+prerequisites, never authorization: `apply` repeats all live preconditions.
 
 Preflight verifies the live base content hash, size and POSIX mode, pins each
 parent directory identity, rejects symlinked or hard-linked destinations,
-refuses protected paths, and refuses to create directories or replace a path
-with a different entry type. Windows mode changes are unsupported and refused.
+refuses protected paths, and refuses file/directory type replacement. New nested
+directories are created parent-first, with durable pending/intent/applied/interrupted
+rows and exact observed identities pinned before contained files publish. Existing
+or concurrently created directories are never adopted or replaced. An uncertain
+mkdir is retained as interrupted and never replayed. Older file-only journals stay
+readable. Directory removals and renames remain unsupported; no recursive deletion
+is performed. Windows mode changes are unsupported and refused.
 The final destination observation compares size, precise mtime/ctime, link count
 and permissions against the entry whose content was read, so an in-place write
 or a hard link created during the last observation is refused instead of
@@ -660,3 +671,19 @@ separate decisions. Runner results remain evidence, board references remain
 metadata, and a released attempt keeps no consumer pins. See
 [isolated file views](isolated-views.md) and
 [resource governance](resource-governance.md).
+
+### Corrected task candidates and cleanup authority
+
+Recorded candidate refs stay immutable. The coordinator can append exact
+`supersedeCandidates` pairs on a non-terminal task during implementation or
+review; both refs must be active latest candidates. Only active latest refs need
+passing verdicts and may be selected as integration sources. Old identities,
+decisions and reports remain available in retained board history.
+
+Deleting a team also removes live membership authorization. Team deletion now
+refuses while scoped snapshots, overlays, submissions, capture intents or evidence
+pins remain. Finish and delete workers/tasks when appropriate, release exact
+consumers with `subagent_view_release` and `subagent_evidence_retention`, then
+collect with `subagent_view_cleanup` before deleting the team. Feature-off or
+unreadable storage fails closed with instructions to restore administration.
+Deletion fences new captures and evidence adoption during this inspection.

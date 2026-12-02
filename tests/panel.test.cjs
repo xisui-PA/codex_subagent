@@ -93,3 +93,24 @@ test('worker articles skip whitespace-only outputs and trim only trailing whites
     assert.deepEqual(labels, ['Task · completed', 'Worker', 'Task · completed', 'Task · completed']);
   } finally { view.close(); }
 });
+
+
+test('private panel distinguishes unsealed edits and routes only immutable diff identities', async () => {
+  let action;
+  const view = fixture(async message => { action = message; });
+  const now = new Date().toISOString();
+  const session = { id: 'worker', title: 'Private', mode: 'governed', revision: 1, state: 'completed', model: { id: 'm', name: 'M' }, permission: 'workspace-write', createdAt: now, updatedAt: now, workspaceRoot: '/logical/project', isolatedView: { snapshotId: 'b'.repeat(64) }, turns: [], messages: [], changes: [] };
+  try {
+    view.panel.update({ ...session, workflow: { revision: 2, files: [], workCapacity: 1, capacity: 2, serviceReserve: 1 } }, []);
+    assert.match(view.node('changes').children[0].textContent, /seal a checkpoint/);
+    const submissionId = 'a'.repeat(64);
+    view.panel.update({ ...session, workflow: { revision: 2, sealedRevision: 1, unsealed: true, submission: { id: submissionId }, changedCount: 1, workCapacity: 1, capacity: 2, serviceReserve: 1, files: [{ path: 'src/a.ts', kind: 'modified', canDiff: true }] } }, []);
+    assert.match(view.node('changes').children[0].textContent, /newer edits remain unsealed/);
+    const row = view.node('changes').children[1];
+    assert.equal(row.children.length, 2, 'private review offers no live revert');
+    row.children[1].onclick();
+    await until(() => action);
+    assert.equal(action.action, 'privateDiff'); assert.equal(action.submissionId, submissionId); assert.equal(action.path, 'src/a.ts');
+    assert.match(view.node('workflow').textContent, /configured capacity: 1 work commands/);
+  } finally { view.close(); }
+});

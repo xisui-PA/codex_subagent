@@ -1,29 +1,30 @@
-# Opt-in Disk-Efficient Team Worker Views (Isolated Snapshots)
+# Disk-Efficient Team Worker Views (Isolated Snapshots)
 
-This document describes the implemented stage of the opt-in disk-efficient
-team-worker feature: shared immutable project snapshots, private per-worker
+This document describes the implemented disk-efficient team-worker feature:
+shared immutable project snapshots, private per-worker
 overlay revisions, sealed submissions, retention pins, cleanup, and the MCP
 tool surface. The task-board records remain separate from this file view. This
-stage implements no automatic dispatch or automatic acceptance. Opt-in
-[team mail](team-mailbox.md) carries peer messages as durable records. A
+stage implements no automatic dispatch or automatic acceptance. [Team mail](team-mailbox.md) carries peer messages as durable records. A
 sealed submission is an immutable artifact, not proof of validation or
-integration. Opt-in [coordinator integration](integration.md) consumes
+integration. [Coordinator integration](integration.md) consumes
 sealed submissions only through explicit decisions. Bound workers
-also get an opt-in bounded private
+also get a bounded private
 shell; unbound legacy workers keep their existing shell behavior unchanged.
 See [runner workspaces](runner-workspaces.md). The coordinator and worker
 protocol that uses these stages is [parallel workflow](parallel-workflow.md).
 
 ## Enabling
 
-The feature is machine/global only and false by default. Both User Settings
-(machine/global scope, not workspace settings) must be set:
+The feature is machine/global only, enabled by default, and turned off only by
+an explicit User Settings disable. Both flags are User Settings
+(machine/global scope, not workspace settings) and default to `true`:
 
-- `codexSubagent.taskBoard.enabled: true`
-- `codexSubagent.isolatedViews.enabled: true`
+- `codexSubagent.taskBoard.enabled`
+- `codexSubagent.isolatedViews.enabled`
 
 The extension reads `isolatedViews.enabled` from the global config value
-only. A marked (already-bound) worker that later loses the flag cannot fall
+only, so a repository setting never changes it. A marked (already-bound) worker
+that later loses the flag cannot fall
 back to live file tools; the host fails with `feature_disabled` instead of
 silently serving the working tree.
 
@@ -55,8 +56,12 @@ silently serving the working tree.
    This never consults live workspace files.
 6. **Pin exact artifacts before consumers use or release them**
    (`subagent_view_pin`) — named pins retaining an exact snapshot or
-   submission. Task-board references, acceptance records, and validation
-   metadata do **not** retain content automatically.
+   submission. Legacy views alone do **not** retain content through task-board
+   references, acceptance records or validation metadata: those are not
+   retention roots. Governed reference-aware cleanup does protect current board
+   references, active receipt references and retained evidence pins, including
+   the sealed inputs of managed results. Either way every consumer still
+   explicitly pins the exact artifact it uses before consuming or releasing it.
 7. **Release roots and clean up** (`subagent_view_release`,
    `subagent_view_cleanup`). Release and cleanup are destructive-hinted;
    other references to the same content remain valid.
@@ -151,7 +156,8 @@ revision deltas and serves `read_file`, `write_file`, `patch_file`,
   reuses Git object-store discovery across files; it still checks
   authorization and reads and verifies the stored bytes on every read.
 - **Shell for bound workers:** with `codexSubagent.taskBoard.enabled`,
-  `isolatedViews.enabled` and `isolatedViews.runners.enabled` all on, a bound
+  `isolatedViews.enabled` and `isolatedViews.runners.enabled` at their
+  default-enabled values, a bound
   worker's `run_command` runs as bounded private shell in its materialized view,
   under its own approval prompt and its own grant kind, with a durable result
   record. It never executes in the main workspace, never inherits legacy
@@ -253,12 +259,14 @@ unchanged.
   and the physical view materializer applies it. General encoding metadata is
   not retained: captured editor text is stored as UTF-8, so a runner must not
   treat a captured editor override as encoding-preserving.
-- Runner execution for bound workers is implemented and opt-in; its slot pool,
+- Runner execution for bound workers is implemented behind the default-enabled
+  runner setting; its slot pool,
   materialized view, immutable command results, containment and approval prompt
-  are described in [runner workspaces](runner-workspaces.md). Integration,
-  automatic dispatch and auto-acceptance remain absent. Peer messaging is the
-  separate opt-in [team mail](team-mailbox.md) record channel, and integration
-  runs only as explicit [coordinator integration](integration.md) decisions.
+  are described in [runner workspaces](runner-workspaces.md). Peer messaging is
+  the separate [team mail](team-mailbox.md) record channel, and composition and
+  publication run only as explicit [coordinator integration](integration.md)
+  decisions: integration is its own implemented layer with separate accept and
+  apply decisions, and no automatic dispatch or auto-acceptance exists.
 
 ## Validation
 

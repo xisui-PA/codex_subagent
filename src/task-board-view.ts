@@ -140,7 +140,7 @@ function taskDetails(workspaceRoot: string, task: BoardTaskSummary): BoardNode[]
   }
   if (task.candidatesCount) {
     nodes.push(section('candidates', 'Candidates', task.candidates.map((ref, index) =>
-      leaf(`candidates:${index}`, `Candidate ${ref.id}`, `v${ref.version}`, [`Candidate ${ref.id} version ${ref.version}`, ref.labelPreview, FULL_RECORD].filter(Boolean).join('\n'))),
+      leaf(`candidates:${index}`, `Candidate ${ref.id}`, `v${ref.version}${ref.superseded ? ' · superseded' : ''}`,  [`Candidate ${ref.id} version ${ref.version}`, ref.labelPreview, FULL_RECORD].filter(Boolean).join('\n'))),
     `${shown(task.candidates.length, task.candidatesCount)} shown (${task.candidatesCount} total), newest last; reference URIs are in the record.`));
   }
   if (task.contractsCount) {

@@ -4898,3 +4898,30 @@ test('deletion blockers consider only in-flight attempts and their exact task re
   assert.deepEqual(integrationDeleteBlockers(attempts, { teamId: '99'.repeat(16) }).map(entry => entry.id),
     ['21'.repeat(32)]);
 });
+
+
+test('integration refuses an explicitly superseded producer candidate', async t => {
+  const h = await harness(t, { tasks: [{ ...task(TASK_A, {
+    candidates: [ART_A, ART_A2], assigneeWorkerId: WORKER_A
+  }), candidateSupersessions: [{ previous: ART_A, replacement: ART_A2 }] }] });
+  await assert.rejects(begin(h.open(), { sources: [{ taskId: TASK_A, taskRevision: 3, artifact: ART_A, evidence: [EV_A] }] }),
+    error => error.code === 'candidate_mismatch');
+});
+
+
+test('an existing attempt cannot begin a new decision with a superseded source but can release', async t => {
+  const h = await harness(t, { sealed: [{ ref: ART_A, options: { workerId: WORKER_A } }] });
+  const service = h.open();
+  const ready = await begin(service);
+  const producer = h.tasks.get(TASK_A);
+  producer.candidates.push(ART_A2);
+  producer.candidateSupersessions = [{ previous: ART_A, replacement: ART_A2 }];
+  await assert.rejects(service.invoke({ action: 'candidate', ownerId: OWNER, teamId: TEAM,
+    attemptId: ready.attemptId, expectedRevision: ready.revision, requestId: 'after-supersession', artifact: ART_C }, authorize),
+  error => error.code === 'candidate_mismatch');
+  const current = await service.invoke(statusArgs({ attemptId: ready.attemptId }), authorize);
+  assert.equal(current.revision, ready.revision);
+  const released = await service.invoke({ action: 'release', ownerId: OWNER, teamId: TEAM,
+    attemptId: ready.attemptId, expectedRevision: ready.revision, requestId: 'release-superseded', abandon: true, releaseRetention: true }, authorize);
+  assert.equal(released.status, 'abandoned');
+});

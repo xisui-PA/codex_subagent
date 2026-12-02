@@ -251,6 +251,16 @@ export class EvidenceRetention {
       return { released: names.length, names };
     });
   }
+  /** Read only this team's pins; a missing namespace remains absent. */
+  async scopePins(ownerId: string, teamId: string): Promise<IntegrationPin[]> {
+    return this.mutex.run(async () => {
+      if (!await this.exists()) {
+        return [];
+      }
+      return structuredClone((await this.open()).pins.filter(pin => pin.ownerId === ownerId && pin.teamId === teamId));
+    });
+  }
+
   /** Holds the pin mutex through deletion so consumers cannot race GC. */
   async withReferences<T>(action: (uris: Set<string>) => Promise<T>): Promise<T> {
     return this.mutex.run(async () => action(new Set((await this.open()).pins.map(p => p.uri))));

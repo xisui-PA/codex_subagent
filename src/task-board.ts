@@ -9,6 +9,9 @@ import type { ReceiptArchive, ReceiptArchivePublication, RequestIdPolicy } from 
 import { atomicWrite, digest, Mutex } from './storage';
 import {
   activeTaskStates,
+  activeCandidateRefs,
+  archivedValidations,
+  sameCandidateRef,
   boardActor,
   boardDataSchema,
   emptyHistory,
@@ -309,6 +312,7 @@ export class TaskBoard {
   private validateTaskRecords(data: BoardData): void {
     this.assertReferenceHistory(data);
     for (const task of data.tasks) {
+      this.assertCandidateSupersessions(task);
       for (const list of [task.candidates, task.agreedContracts]) {
         const seen = new Set<string>();
         for (const ref of list) {
@@ -319,7 +323,10 @@ export class TaskBoard {
           seen.add(key);
         }
       }
-      for (const v of task.validations) {
+      // Current verdicts and the archived audit trail are both stored history:
+      // each must name a recorded exact candidate and keep reusable resultRef
+      // metadata immutable. An archived verdict is never consulted for acceptance.
+      for (const v of [...task.validations, ...archivedValidations(task)]) {
         this.assertValidation(data, task, v.candidateVersion, v.artifactId, v.resultRef);
       }
       if (task.state === 'accepted') {
@@ -356,14 +363,14 @@ export class TaskBoard {
         throw new WorkerError(code, `Task ${taskId} ${namespace} ${ref.id} v${ref.version} was re-recorded with a different uri/label than its durable history.`);
       }
     };
-    const scanTask = (taskId: string, task: { candidates: RefLike[]; agreedContracts: RefLike[]; validations: { resultRef?: RefLike }[] }): void => {
+    const scanTask = (taskId: string, task: { candidates: RefLike[]; agreedContracts: RefLike[]; validations: { resultRef?: RefLike }[]; validationHistory?: { resultRef?: RefLike }[] }): void => {
       for (const ref of task.candidates) {
         visit(taskId, 'candidate', 'ref_conflict', ref);
       }
       for (const ref of task.agreedContracts) {
         visit(taskId, 'contract', 'ref_conflict', ref);
       }
-      for (const v of task.validations) {
+      for (const v of [...task.validations, ...(task.validationHistory ?? [])]) {
         if (v.resultRef) {
           visit(taskId, 'report', 'validation_invalid', v.resultRef);
         }
@@ -611,7 +618,7 @@ export class TaskBoard {
       if (!task.success) {
         continue;
       }
-      for (const [kind, refs] of [['candidate', task.data.candidates], ['contract', task.data.agreedContracts], ['report', task.data.validations.flatMap(v => v.resultRef ? [v.resultRef] : [])]] as const) {
+      for (const [kind, refs] of [['candidate', task.data.candidates], ['contract', task.data.agreedContracts], ['report', [...task.data.validations, ...archivedValidations(task.data)].flatMap(v => v.resultRef ? [v.resultRef] : [])]] as const) {
         for (const ref of refs) {
           history.set(digest([task.data.id, kind, ref.id, ref.version]), { taskId: task.data.id, kind, ref });
         }
@@ -852,15 +859,17 @@ export class TaskBoard {
   }
   retainedUris(): Set<string> {
     const data = this.requireOpen(); const uris = new Set<string>();
+    const reportRefs = (task: Pick<BoardTask, 'validations' | 'validationHistory'>): Ref[] =>
+      [...task.validations, ...archivedValidations(task)].flatMap(v => v.resultRef ? [v.resultRef] : []);
     for (const task of data.tasks) {
-      for (const ref of [...task.candidates, ...task.agreedContracts, ...task.validations.flatMap(v => v.resultRef ? [v.resultRef] : [])]) {
+      for (const ref of [...task.candidates, ...task.agreedContracts, ...reportRefs(task)]) {
         uris.add(ref.uri);
       }
     }
     for (const receipt of Object.values(data.requests)) {
       const task = taskSchema.safeParse(receipt.result);
       if (task.success) {
-        for (const ref of [...task.data.candidates, ...task.data.agreedContracts, ...task.data.validations.flatMap(v => v.resultRef ? [v.resultRef] : [])]) {
+        for (const ref of [...task.data.candidates, ...task.data.agreedContracts, ...reportRefs(task.data)]) {
           uris.add(ref.uri);
         }
       }
@@ -1037,7 +1046,12 @@ export class TaskBoard {
     if (!task.candidates.some(ref => ref.id === artifactId && ref.version === candidateVersion)) {
       throw new WorkerError('validation_invalid', `Task ${task.id} has no candidate artifact ${artifactId} v${candidateVersion}.`);
     }
-    const existing = resultRef ? task.validations.find(ref => ref.resultRef?.id === resultRef.id && ref.resultRef?.version === resultRef.version) : undefined;
+    // Archived verdicts are immutable audit history too, so a resultRef they
+    // already name can never be re-bound (and a live one can never be rebound to
+    // a uri/label an archived verdict disproves).
+    const existing = resultRef
+      ? [...task.validations, ...archivedValidations(task)].find(ref => ref.resultRef?.id === resultRef.id && ref.resultRef?.version === resultRef.version)
+      : undefined;
     if (existing?.resultRef && resultRef && (
       existing.resultRef.uri !== resultRef.uri
       || existing.resultRef.label !== resultRef.label
@@ -1062,13 +1076,64 @@ export class TaskBoard {
       ];
       throw new WorkerError('acceptance_invalid', `Task ${task.id} is not ready for acceptance: ${reasons.join('; ')}.`);
     }
-    const latest = new Map<string, number>();
-    for (const candidate of task.candidates) {
-      latest.set(candidate.id, Math.max(latest.get(candidate.id) ?? 0, candidate.version));
-    }
-    for (const [artifactId, version] of latest) {
+    for (const { id: artifactId, version } of activeCandidateRefs(task)) {
       if ([...task.validations].reverse().find(ref => ref.artifactId === artifactId && ref.candidateVersion === version)?.outcome !== 'passed') {
         throw new WorkerError('acceptance_invalid', `Task ${task.id} has no passed verdict for the latest candidate ${artifactId} v${version}; stale or failed verdicts do not count.`);
+      }
+    }
+  }
+
+  /**
+   * Moves the ACTIVE verdicts into the durable audit trail before a rework
+   * transition clears them. They keep their original insertion order (never a
+   * caller timestamp sort), a byte-identical archived repeat is a no-op, and an
+   * archive that would exceed its bound refuses the WHOLE mutation before the
+   * draft (and therefore the receipt) is touched - no verdict is evicted.
+   */
+  private archiveActiveValidations(task: BoardTask): void {
+    const active = task.validations;
+    if (active.length === 0) {
+      return;
+    }
+    const archived = [...archivedValidations(task)];
+    const seen = new Set(archived.map(entry => digest(entry)));
+    for (const entry of active) {
+      const key = digest(entry);
+      if (!seen.has(key)) {
+        seen.add(key);
+        archived.push(entry);
+      }
+    }
+    if (archived.length !== (task.validationHistory?.length ?? 0)) {
+      if (archived.length > limits.validationHistory) {
+        throw new WorkerError('capacity_exceeded', `Task ${task.id} already retains ${task.validationHistory?.length ?? 0} archived validations (bound ${limits.validationHistory}) and this rework would archive ${active.length} more, needing ${archived.length}. No verdict is evicted and no state or receipt changed; re-verify the recorded evidence again under the active bound (${limits.validations}) and keep the audit trail intact, or start a new task whose evidence this task does not need to retain.`);
+      }
+      task.validationHistory = archived;
+    }
+    task.validations = [];
+  }
+
+  /** Stored history must never omit identities, branch or cycle. */
+  private assertCandidateSupersessions(task: BoardTask): void {
+    const links = task.candidateSupersessions ?? [];
+    const edges = new Map<string, string>();
+    const key = (ref: Ref): string => JSON.stringify([ref.id, ref.version, ref.uri]);
+    for (const link of links) {
+      if (link.previous.id === link.replacement.id
+        || ![link.previous, link.replacement].every(ref => task.candidates.some(candidate => sameCandidateRef(candidate, ref)))
+        || edges.has(key(link.previous))) {
+        throw new WorkerError('candidate_supersession_invalid', 'Supersession requires two distinct recorded candidate identities and one replacement per exact previous ref.');
+      }
+      edges.set(key(link.previous), key(link.replacement));
+    }
+    for (const start of edges.keys()) {
+      const visited = new Set<string>();
+      let current: string | undefined = start;
+      while (current !== undefined) {
+        if (visited.has(current)) {
+          throw new WorkerError('candidate_supersession_invalid', 'Candidate supersession cannot contain a cycle.');
+        }
+        visited.add(current); current = edges.get(current);
       }
     }
   }
@@ -1246,6 +1311,26 @@ export class TaskBoard {
           }
           this.applyRefList(task, 'candidates', parsed.candidates);
         }
+        if (parsed.supersedeCandidates?.length) {
+          if (!isCoordinator || !['in_progress', 'submitted', 'validating'].includes(task.state)) {
+            throw new WorkerError('transition_invalid', 'Only the coordinator may supersede candidates during implementation or review.');
+          }
+          for (const link of parsed.supersedeCandidates) {
+            if (task.candidateSupersessions?.some(prior => sameCandidateRef(prior.previous, link.previous) && sameCandidateRef(prior.replacement, link.replacement))) {
+              continue;
+            }
+            const active = activeCandidateRefs(task);
+            if (!active.some(ref => sameCandidateRef(ref, link.previous)) || !active.some(ref => sameCandidateRef(ref, link.replacement))) {
+              throw new WorkerError('candidate_supersession_invalid', 'Both previous and replacement must be exact active latest candidate refs.');
+            }
+            task.candidateSupersessions ??= [];
+            if (task.candidateSupersessions.length >= limits.candidates) {
+              throw new WorkerError('capacity_exceeded', 'Candidate supersession history is full.');
+            }
+            task.candidateSupersessions.push(structuredClone(link));
+            this.assertCandidateSupersessions(task);
+          }
+        }
         if (isCoordinator && parsed.agreedContracts) {
           this.applyContracts(data, task, parsed.agreedContracts);
         }
@@ -1282,10 +1367,10 @@ export class TaskBoard {
             throw new WorkerError('transition_invalid', `Task ${task.id} needs at least one submitted candidate before validating.`);
           }
           if (to === 'in_progress' && prev !== 'ready') {
-            task.validations = [];
+            this.archiveActiveValidations(task);
           }
           if (to === 'ready') {
-            task.validations = [];
+            this.archiveActiveValidations(task);
           }
           task.state = to;
           if (activeTaskStates.includes(task.state) && task.assigneeWorkerId) {
@@ -1318,6 +1403,9 @@ export class TaskBoard {
         }
         if (parsed.candidates !== undefined) {
           parts.push('candidates');
+        }
+        if (parsed.supersedeCandidates?.length) {
+          parts.push('candidate supersession');
         }
         if (isCoordinator && parsed.agreedContracts) {
           parts.push('contracts');

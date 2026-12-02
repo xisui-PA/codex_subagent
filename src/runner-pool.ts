@@ -2,6 +2,10 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
+import {
+  RUNNER_MATERIAL_OWNER_FILE, assertRunnerMaterialOwnership, materialLeaseChildren, materialLeasePaths, resolveRunnerMaterial,
+  validateMaterialConfig, type RunnerMaterialConfig, type RunnerMaterialRegistration
+} from './runner-material-storage';
 import { Mutex, atomicWrite } from './storage';
 import { WorkerError } from './types';
 
@@ -131,6 +135,16 @@ export interface RunnerLeaseRecord {
   readonly directory: string;
   readonly sourceDir: string;
   readonly tempDir: string;
+  /**
+   * Exact external material root of this lease, when the pool materializes
+   * outside the store. Absent means the legacy in-store layout, whose paths are
+   * the pool-relative spellings above. Both fields are additive: a journal that
+   * predates them keeps working unchanged, and a journal that carries them is
+   * rederived from the pool's own registration rather than trusted.
+   */
+  readonly materialRoot?: string;
+  /** Exact material lease directory: `<materialRoot>/<leaseId>`. */
+  readonly materialDirectory?: string;
   readonly process: RunnerProcessIdentity | null;
   /** Retain the directory even when processes are proven drained. */
   readonly preserve: boolean;
@@ -257,6 +271,12 @@ export interface RunnerPoolOptions {
   writeJournal?: (file: string, text: string) => Promise<void>;
   /** Conservative recovery proof; defaults to "cannot prove any drain". */
   proveDrained?: RunnerProcessProof;
+  /**
+   * Short external material root for this pool's lease directories. Absent keeps
+   * the legacy in-store layout. A persisted registration always wins over the
+   * configured base, so a changed environment never switches roots.
+   */
+  material?: RunnerMaterialConfig;
 }
 
 interface PoolJournal {
@@ -413,6 +433,27 @@ function leasePaths(root: string, slot: number, leaseId: string): { directory: s
   return { directory, sourceDir: path.join(directory, SOURCE_DIRECTORY), tempDir: path.join(directory, TEMP_DIRECTORY) };
 }
 
+/** One lease's exact paths, plus its material identity when it has one. */
+interface LeaseLayout {
+  readonly directory: string;
+  readonly sourceDir: string;
+  readonly tempDir: string;
+  /** Exact registered material root; absent means the legacy layout. */
+  readonly materialRoot?: string;
+}
+
+/**
+ * The exact physical directory a lease owns.
+ *
+ * `record.directory` is the ACTUAL physical lease root for every record: a
+ * legacy lease keeps the pool-relative `slots/<slot>/<leaseId>` spelling, and a
+ * material lease is `<registered root>/<leaseId>` (so `materialDirectory` and
+ * `directory` are the same path). Journal validation re-derived that spelling
+ * before the record reached memory, so release, cleanup, recovery, reservation
+ * failure, unknown detection and tombstone collection all act on exactly the
+ * same proven directory. No extra in-store metadata directory is manufactured
+ * for a new material lease, so nothing in the store is left to forget.
+ */
 async function lstatOrNull(target: string): Promise<Awaited<ReturnType<typeof fs.lstat>> | null> {
   try {
     return await fs.lstat(target);
@@ -532,7 +573,8 @@ const emptyJournal = (root: string): PoolJournal => ({ schema: 1, root, revision
  * physical range) because it occupies nothing and reconciliation drops it
  * before any slot is handed out again.
  */
-function validateJournal(raw: unknown, root: string, capacity: number): PoolJournal {
+function validateJournal(raw: unknown, root: string, capacity: number,
+  material?: RunnerMaterialRegistration): PoolJournal {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     corrupt('The runner pool journal must be an object.');
   }
@@ -568,7 +610,7 @@ function validateJournal(raw: unknown, root: string, capacity: number): PoolJour
     if (!LEASE_ID_RE.test(key)) {
       corrupt(`The runner pool lease key ${JSON.stringify(key)} is not a 32-hex lease id.`);
     }
-    const lease = validateLeaseRecord(value, key, root, capacity);
+    const lease = validateLeaseRecord(value, key, root, capacity, material);
     if (lease.sequence > highestSequence) {
       highestSequence = lease.sequence;
     }
@@ -589,15 +631,17 @@ function validateJournal(raw: unknown, root: string, capacity: number): PoolJour
   };
 }
 
-function validateLeaseRecord(value: unknown, key: string, root: string, capacity: number): RunnerLeaseRecord {
+function validateLeaseRecord(value: unknown, key: string, root: string, capacity: number,
+  material?: RunnerMaterialRegistration): RunnerLeaseRecord {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     corrupt(`Lease ${key} must be an object.`);
   }
   const record = value as Record<string, unknown>;
   const required = ['leaseId', 'slot', 'sequence', 'state', 'phase', 'owner', 'directory', 'sourceDir', 'tempDir',
     'process', 'preserve', 'createdAt', 'updatedAt'];
+  const optional = ['diagnostic', 'materialRoot', 'materialDirectory'];
   const fields = Object.keys(record);
-  if (fields.some(field => field !== 'diagnostic' && !required.includes(field)) || required.some(field => !fields.includes(field))) {
+  if (fields.some(field => !optional.includes(field) && !required.includes(field)) || required.some(field => !fields.includes(field))) {
     corrupt(`Lease ${key} has unknown or missing fields.`);
   }
   if (record.leaseId !== key) {
@@ -629,9 +673,35 @@ function validateLeaseRecord(value: unknown, key: string, root: string, capacity
   }
   const owner = requireOwner(record.owner as RunnerLeaseOwner);
   const slot = record.slot as number;
-  const paths = leasePaths(root, slot, key);
-  if (record.directory !== paths.directory || record.sourceDir !== paths.sourceDir || record.tempDir !== paths.tempDir) {
-    corrupt(`Lease ${key} does not carry this pool's exact directory paths.`);
+  const legacy = leasePaths(root, slot, key);
+  const materialRoot = record.materialRoot;
+  const materialDirectory = record.materialDirectory;
+  // The record's exact physical directory. A record without material fields is a
+  // legacy lease and keeps the pool-relative spelling byte for byte; a material
+  // record's physical directory IS its registered material directory.
+  let physical = legacy;
+  if (materialRoot === undefined && materialDirectory === undefined) {
+    if (record.directory !== legacy.directory || record.sourceDir !== legacy.sourceDir || record.tempDir !== legacy.tempDir) {
+      corrupt(`Lease ${key} does not carry this pool's exact directory paths.`);
+    }
+  } else {
+    if (typeof materialRoot !== 'string' || typeof materialDirectory !== 'string') {
+      corrupt(`Lease ${key} must record both its material root and its material directory, or neither.`);
+    }
+    if (material === undefined) {
+      corrupt(`Lease ${key} records a material directory but this pool has no runner material registration.`);
+    }
+    // Re-derive the exact spellings from the authoritative registration; the
+    // journal's own paths are compared against them and never trusted.
+    const expected = materialLeasePaths(material, key);
+    if (materialRoot !== material.root) {
+      corrupt(`Lease ${key} does not carry this pool's exact material root.`);
+    }
+    if (record.directory !== expected.directory || materialDirectory !== expected.directory
+      || record.sourceDir !== expected.sourceDir || record.tempDir !== expected.tempDir) {
+      corrupt(`Lease ${key} does not carry this pool's exact material directory paths.`);
+    }
+    physical = expected;
   }
   const process = record.process === null ? null : requireProcessIdentity(record.process);
   if (typeof record.preserve !== 'boolean') {
@@ -660,9 +730,13 @@ function validateLeaseRecord(value: unknown, key: string, root: string, capacity
     state: record.state as RunnerLeaseState,
     phase: record.phase as RunnerLeasePhase,
     owner,
-    directory: paths.directory,
-    sourceDir: paths.sourceDir,
-    tempDir: paths.tempDir,
+    directory: physical.directory,
+    sourceDir: physical.sourceDir,
+    tempDir: physical.tempDir,
+    ...(materialRoot === undefined ? {} : {
+      materialRoot: materialRoot as string,
+      materialDirectory: materialDirectory as string
+    }),
     process,
     preserve: record.preserve,
     createdAt: record.createdAt as string,
@@ -787,37 +861,63 @@ interface RemovalVerdict {
 }
 
 /**
- * Verify and delete one lease directory. The pool root, its slots directory, the
- * slot directory and the lease directory must all be plain directories (never
- * symlinks or junctions) and the lease directory must sit strictly inside the
- * pool. NESTED links are then unlinked as leaves without traversal, so ordinary
- * dependency/build output (node_modules/.bin links, hard-linked artifacts) can
- * be discarded safely while outside targets stay untouched.
+ * Verify and delete one lease's physical directory.
+ *
+ * A legacy lease directory requires the pool root, its slots directory, the slot
+ * directory and the lease directory to be plain directories (never symlinks or
+ * junctions) and to sit strictly inside the pool. A material lease directory
+ * requires the pool's registered material root to still be plain at every
+ * managed component AND to still carry this exact store's owner marker, so a
+ * swapped, junctioned or foreign root is never traversed or purged. NESTED links
+ * are then unlinked as leaves without traversal, so ordinary dependency/build
+ * output (node_modules/.bin links, hard-linked artifacts) can be discarded safely
+ * while outside targets stay untouched.
  */
-async function removeLeaseDirectory(root: string, record: RunnerLeaseRecord): Promise<RemovalVerdict> {
-  if (await lstatOrNull(record.directory) === null) {
+async function removeLeaseDirectory(root: string, record: RunnerLeaseRecord,
+  material?: RunnerMaterialRegistration): Promise<RemovalVerdict> {
+  const directory = record.directory;
+  if (await lstatOrNull(directory) === null) {
     return { safe: true };
   }
-  if (!isStrictlyInside(root, record.directory)) {
-    return { safe: false, reason: 'the lease directory is outside the pool' };
-  }
-  const chain = [root, path.join(root, SLOTS_DIRECTORY), path.join(root, SLOTS_DIRECTORY, String(record.slot))];
-  for (const component of chain) {
-    if (await plainDirectory(component) !== 'plain') {
-      return { safe: false, reason: `${path.basename(component)} is not a plain directory` };
+  if (record.materialDirectory === undefined) {
+    if (!isStrictlyInside(root, directory)) {
+      return { safe: false, reason: 'the lease directory is outside the pool' };
+    }
+    const chain = [root, path.join(root, SLOTS_DIRECTORY), path.join(root, SLOTS_DIRECTORY, String(record.slot))];
+    for (const component of chain) {
+      if (await plainDirectory(component) !== 'plain') {
+        return { safe: false, reason: `${path.basename(component)} is not a plain directory` };
+      }
+    }
+  } else {
+    if (material === undefined || record.materialRoot !== material.root || record.materialDirectory !== directory) {
+      return { safe: false, reason: "the lease material directory is not this pool's registered material directory" };
+    }
+    try {
+      await assertRunnerMaterialOwnership(material);
+    } catch (error) {
+      return { safe: false, reason: describeFailure(error) };
+    }
+    if (!isStrictlyInside(material.root, directory)) {
+      return { safe: false, reason: 'the lease material directory is outside the material root' };
     }
   }
-  if (await plainDirectory(record.directory) !== 'plain') {
+  if (await plainDirectory(directory) !== 'plain') {
     return { safe: false, reason: 'the lease directory is not a plain directory' };
   }
-  const tree = await purgeTree(record.directory, { left: MAX_REMOVE_ENTRIES });
+  const tree = await purgeTree(directory, { left: MAX_REMOVE_ENTRIES });
   if (!tree.safe) {
     return tree;
   }
-  if (await lstatOrNull(record.directory) !== null) {
+  if (await lstatOrNull(directory) !== null) {
     return { safe: false, reason: 'the lease directory could not be removed completely' };
   }
   return { safe: true };
+}
+
+/** True while the physical directory this lease owns still exists (tombstone proof). */
+async function leaseDirectoryPresent(record: RunnerLeaseRecord): Promise<boolean> {
+  return await lstatOrNull(record.directory) !== null;
 }
 
 /** Canonicalize existing ancestors without requiring a removed project root. */
@@ -996,6 +1096,12 @@ export class RunnerPool {
   private readonly proveDrained?: RunnerProcessProof;
   private readonly closeTimeoutMs: number;
   private readonly projectRoot?: string;
+  private readonly materialConfig?: RunnerMaterialConfig;
+  /**
+   * Resolved once on open(). A persisted registration always wins, so a changed
+   * environment never switches this pool to another root mid-lifetime.
+   */
+  private material?: RunnerMaterialRegistration;
   private waiters: PoolWaiter[] = [];
   /** Slots promised to admitted requests whose reservation is still in flight. */
   private claims = 0;
@@ -1034,6 +1140,9 @@ export class RunnerPool {
     if (options.proveDrained !== undefined && typeof options.proveDrained !== 'function') {
       throw new WorkerError('invalid_pool_config', 'proveDrained must be a function.');
     }
+    // Validated (and copied) here so a malformed material option is refused
+    // before anything is opened, exactly like every other configuration bound.
+    this.materialConfig = options.material === undefined ? undefined : validateMaterialConfig(options.material);
     this.admission = options.admission;
     this.directory = path.resolve(directory);
     this.journalFile = path.join(this.directory, JOURNAL_FILE);
@@ -1195,7 +1304,9 @@ export class RunnerPool {
           continue;
         }
         if (record.state === 'released') {
-          if (await lstatOrNull(record.directory) === null) {
+          // Both spellings count: the legacy metadata directory and the exact
+          // material directory. A record is dropped only when BOTH are gone.
+          if (!await leaseDirectoryPresent(record)) {
             plan.drops.add(record.leaseId);
             discarded.push(record.leaseId);
           } else {
@@ -1207,7 +1318,7 @@ export class RunnerPool {
           retained.push({ leaseId: record.leaseId, reason: 'the process drain could not be proven' });
           continue;
         }
-        const removal = await removeLeaseDirectory(this.directory, record);
+        const removal = await removeLeaseDirectory(this.directory, record, this.material);
         if (!removal.safe) {
           plan.quarantines.set(record.leaseId, this.quarantineRecord(record, removal.reason ?? 'the lease directory could not be verified'));
           retained.push({ leaseId: record.leaseId, reason: removal.reason ?? 'the lease directory could not be verified' });
@@ -1367,7 +1478,7 @@ export class RunnerPool {
           leaseId: live.id, slot: live.slot, state: 'quarantined', deleted: false, diagnostic: quarantined.diagnostic
         });
       }
-      const removal = await removeLeaseDirectory(this.directory, record);
+      const removal = await removeLeaseDirectory(this.directory, record, this.material);
       if (!removal.safe) {
         // Never clean or reuse an unverifiable directory: retain it durably.
         const quarantined = this.quarantineRecord(record, `${diagnostic ?? 'unsafe to delete'}: ${removal.reason ?? 'unverified directory'}`);
@@ -1421,7 +1532,7 @@ export class RunnerPool {
         if (record.state !== 'released' || record.owner.ownerId !== validated.ownerId || record.owner.teamId !== validated.teamId) {
           continue;
         }
-        if (this.live.has(record.leaseId) || await lstatOrNull(record.directory) !== null) {
+        if (this.live.has(record.leaseId) || await leaseDirectoryPresent(record)) {
           continue;
         }
         collected.push(record.leaseId);
@@ -1437,6 +1548,18 @@ export class RunnerPool {
       return collected.length;
     });
   }
+  /**
+   * This pool's exact resolved material registration, once it is open, or
+   * undefined when it keeps the legacy in-store layout. Read-only and copied,
+   * so a caller can prove an exact material path against the SAME authoritative
+   * registration the pool validated its journal with, even after the lease
+   * record was released and its tombstone collected. It never resolves or
+   * creates anything itself.
+   */
+  materialRegistration(): RunnerMaterialRegistration | undefined {
+    return this.material === undefined ? undefined : Object.freeze({ ...this.material });
+  }
+
   /** Frozen durable record for one lease id, when the journal still holds it. */
   leaseRecord(leaseId: string): RunnerLeaseRecord | undefined {
     const record = this.journal.leases[leaseId];
@@ -1477,6 +1600,16 @@ export class RunnerPool {
     if (await plainDirectory(this.directory) !== 'plain') {
       invalidPath('The runner pool directory must be a plain directory, not a symlink or junction.');
     }
+    // Resolve the optional short material root BEFORE any lease path is derived
+    // or created. The registration is durable first, and a registration, marker
+    // or ownership failure refuses this open instead of continuing with files
+    // nothing accounts for.
+    if (this.materialConfig !== undefined) {
+      this.material = await resolveRunnerMaterial(this.materialConfig, {
+        poolDirectory: this.directory,
+        ...(this.projectRoot === undefined ? {} : { projectRoot: this.projectRoot })
+      });
+    }
     let text: string | undefined;
     const stat = await lstatOrNull(this.journalFile);
     if (stat !== null) {
@@ -1504,6 +1637,13 @@ export class RunnerPool {
           corrupt('The runner pool journal is missing but slot directories exist; refusing to start a fresh pool over them.');
         }
       }
+      // The same rule covers the external material root: a missing journal over
+      // registered material children could hide a still-running or uncertain
+      // tree that no record could ever reconcile, so it fails closed too. The
+      // owner marker alone is not material.
+      if (this.material !== undefined && (await materialLeaseChildren(this.material.store)).length > 0) {
+        corrupt('The runner pool journal is missing but the registered material root holds lease directories; refusing to start a fresh pool over them.');
+      }
       this.journal = emptyJournal(this.directory);
       await this.publish(() => undefined);
     } else {
@@ -1513,7 +1653,7 @@ export class RunnerPool {
       } catch {
         corrupt('The runner pool journal is not valid JSON.');
       }
-      this.journal = validateJournal(parsed, this.directory, this.capacity);
+      this.journal = validateJournal(parsed, this.directory, this.capacity, this.material);
     }
     const plan = await this.reconcile();
     if (!planIsEmpty(plan)) {
@@ -1540,7 +1680,7 @@ export class RunnerPool {
     const plan = frozenPlan();
     for (const record of Object.values(this.journal.leases)) {
       if (record.state === 'released') {
-        if (await lstatOrNull(record.directory) === null) {
+        if (!await leaseDirectoryPresent(record)) {
           plan.drops.add(record.leaseId);
           this.diagnose(`Lease ${record.leaseId} was already released and cleaned; its tombstone was dropped.`);
         }
@@ -1556,7 +1696,7 @@ export class RunnerPool {
         continue;
       }
       if (neverStarted(record)) {
-        const removal = await removeLeaseDirectory(this.directory, record);
+        const removal = await removeLeaseDirectory(this.directory, record, this.material);
         if (removal.safe) {
           plan.drops.add(record.leaseId);
           this.diagnose(`Abandoned lease ${record.leaseId} never started (phase ${record.phase}); it was cleaned.`);
@@ -1567,7 +1707,7 @@ export class RunnerPool {
         continue;
       }
       if (await this.prove(record)) {
-        const removal = await removeLeaseDirectory(this.directory, record);
+        const removal = await removeLeaseDirectory(this.directory, record, this.material);
         if (removal.safe) {
           plan.drops.add(record.leaseId);
           this.diagnose(`Lease ${record.leaseId} was proven drained and its directory was removed.`);
@@ -1598,8 +1738,12 @@ export class RunnerPool {
     }
   }
 
-  /** Unknown pool entries are preserved and reported, never deleted. */
-  private async collectUnknown(): Promise<string[]> {
+  /**
+   * Unknown pool entries are preserved and reported, never deleted. The
+   * registered material root is scanned the same way (see collectUnknown), so a
+   * lease renamed or added there is reported instead of being adopted.
+   */
+  private async collectUnknownPool(): Promise<string[]> {
     const unknown: string[] = [];
     const rootEntries = (await fs.readdir(this.directory).catch(() => [] as string[])).sort();
     const slotsPath = path.join(this.directory, SLOTS_DIRECTORY);
@@ -1639,6 +1783,39 @@ export class RunnerPool {
         if (!LEASE_ID_RE.test(leaseName) || !known.has(leasePath)) {
           unknown.push(path.join(SLOTS_DIRECTORY, slotName, leaseName));
         }
+      }
+    }
+    return unknown;
+  }
+
+  /**
+   * Unknown entries of the pool plus those of the registered material root.
+   * A material child is known only when a non-released record claims that exact
+   * lease id; anything else is reported and preserved, never adopted or deleted.
+   */
+  private async collectUnknown(): Promise<string[]> {
+    const unknown = await this.collectUnknownPool();
+    const material = this.material;
+    if (material === undefined) {
+      return unknown;
+    }
+    const rootStat = await lstatOrNull(material.root);
+    if (rootStat === null) {
+      return unknown;
+    }
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      unknown.push(material.root);
+      return unknown;
+    }
+    const known = new Set(Object.values(this.journal.leases)
+      .filter(record => record.state !== 'released' && record.materialDirectory !== undefined)
+      .map(record => record.leaseId));
+    for (const name of (await fs.readdir(material.root).catch(() => [] as string[])).sort()) {
+      if (name === RUNNER_MATERIAL_OWNER_FILE) {
+        continue;
+      }
+      if (!LEASE_ID_RE.test(name) || !known.has(name)) {
+        unknown.push(path.join(material.root, name));
       }
     }
     return unknown;
@@ -2050,7 +2227,7 @@ export class RunnerPool {
    */
   private async reserveLocked(slot: number, owner: RunnerLeaseOwner, caller?: AbortSignal,
     onReserved?: () => void, leaseId = randomUUID().replace(/-/g, '')): Promise<LeaseGrant> {
-    const paths = leasePaths(this.directory, slot, leaseId);
+    const layout = this.leaseLayout(slot, leaseId);
     const sequence = this.journal.nextSequence;
     const stamp = nowIso();
     const record: RunnerLeaseRecord = {
@@ -2060,9 +2237,10 @@ export class RunnerPool {
       state: 'reserved',
       phase: 'reserved',
       owner,
-      directory: paths.directory,
-      sourceDir: paths.sourceDir,
-      tempDir: paths.tempDir,
+      directory: layout.directory,
+      sourceDir: layout.sourceDir,
+      tempDir: layout.tempDir,
+      ...(layout.materialRoot === undefined ? {} : { materialRoot: layout.materialRoot, materialDirectory: layout.directory }),
       process: null,
       preserve: false,
       createdAt: stamp,
@@ -2076,9 +2254,9 @@ export class RunnerPool {
       // Verify every ancestor FIRST and create missing ones one component at a
       // time: nothing is ever created through, or recursively past, an
       // unverified (possibly swapped/junction) pool component.
-      await this.createLeaseDirectories(slot, paths);
+      await this.createLeaseDirectories(slot, layout);
     } catch (error) {
-      const removal = await removeLeaseDirectory(this.directory, record);
+      const removal = await removeLeaseDirectory(this.directory, record, this.material);
       const quarantined = removal.safe ? undefined : this.quarantineRecord(record, `setup failed: ${removal.reason ?? 'unverified directory'}`);
       await this.publish(draft => {
         if (quarantined === undefined) {
@@ -2105,22 +2283,57 @@ export class RunnerPool {
   }
 
   /**
+   * Exact paths of one lease. With a material registration the lease root is
+   * `<registered root>/<leaseId>` and holds the `s`/`t` directories; without one
+   * the historical pool-relative layout is kept byte for byte, so existing
+   * records, active trees and quarantined data are never moved.
+   */
+  private leaseLayout(slot: number, leaseId: string): LeaseLayout {
+    const material = this.material;
+    if (material === undefined) {
+      return leasePaths(this.directory, slot, leaseId);
+    }
+    const paths = materialLeasePaths(material, leaseId);
+    return Object.freeze({
+      directory: paths.directory,
+      sourceDir: paths.sourceDir,
+      tempDir: paths.tempDir,
+      materialRoot: material.root
+    });
+  }
+
+  /**
    * Create the lease directories ONE component at a time, proving each parent
    * immediately before its child is created. Missing ancestors are created
    * non-recursively, so no step ever traverses an unverified component: a
-   * `slots` or slot path that was swapped for a symlink/junction makes this
-   * throw before anything is created outside the pool.
+   * `slots`, slot, material-root or managed-parent path that was swapped for a
+   * symlink/junction makes this throw before anything is created outside it.
    */
-  private async createLeaseDirectories(slot: number, paths: { directory: string; sourceDir: string; tempDir: string }): Promise<void> {
+  private async createLeaseDirectories(slot: number, layout: LeaseLayout): Promise<void> {
     await this.assertPlainAncestor(this.directory, 'the runner pool directory');
-    const slotsPath = path.join(this.directory, SLOTS_DIRECTORY);
-    await this.ensurePlainChild(this.directory, slotsPath, 'the runner pool slots directory');
-    const slotPath = path.join(slotsPath, String(slot));
-    await this.ensurePlainChild(slotsPath, slotPath, `runner pool slot ${slot}`);
-    await this.ensurePlainChild(slotPath, paths.directory, 'the lease directory');
-    // Re-prove the lease directory immediately before each descendant write.
-    await this.ensurePlainChild(paths.directory, paths.sourceDir, 'the lease source directory');
-    await this.ensurePlainChild(paths.directory, paths.tempDir, 'the lease temp directory');
+    if (layout.materialRoot === undefined) {
+      const slotsPath = path.join(this.directory, SLOTS_DIRECTORY);
+      await this.ensurePlainChild(this.directory, slotsPath, 'the runner pool slots directory');
+      const slotPath = path.join(slotsPath, String(slot));
+      await this.ensurePlainChild(slotsPath, slotPath, `runner pool slot ${slot}`);
+      await this.ensurePlainChild(slotPath, layout.directory, 'the lease directory');
+      // Re-prove the lease directory immediately before each descendant write.
+      await this.ensurePlainChild(layout.directory, layout.sourceDir, 'the lease source directory');
+      await this.ensurePlainChild(layout.directory, layout.tempDir, 'the lease temp directory');
+      return;
+    }
+    const material = this.material;
+    if (material === undefined || material.root !== layout.materialRoot) {
+      throw new Error("the lease material root is not this pool's registered material root");
+    }
+    // The pool's own directory stays proved plain (it keeps the journal), and
+    // the registered material root must be plain at every component AND still
+    // carry this exact store's owner marker, so the lease is never created
+    // through a swapped, junctioned or foreign root.
+    await assertRunnerMaterialOwnership(material);
+    await this.ensurePlainChild(material.root, layout.directory, 'the lease material directory', material.root);
+    await this.ensurePlainChild(layout.directory, layout.sourceDir, 'the lease source directory', material.root);
+    await this.ensurePlainChild(layout.directory, layout.tempDir, 'the lease temp directory', material.root);
   }
 
   /** A plain directory, never a symlink or junction; errors are setup failures. */
@@ -2135,9 +2348,9 @@ export class RunnerPool {
    * only when it is absent, re-proving the parent immediately before the
    * create effect and the child immediately after it.
    */
-  private async ensurePlainChild(parent: string, child: string, label: string): Promise<void> {
-    if (!isStrictlyInside(this.directory, child)) {
-      throw new Error(`${label} is outside the runner pool`);
+  private async ensurePlainChild(parent: string, child: string, label: string, insideRoot = this.directory): Promise<void> {
+    if (!isStrictlyInside(insideRoot, child)) {
+      throw new Error(`${label} is outside its verified root ${insideRoot}`);
     }
     await this.assertPlainAncestor(parent, `${label} parent`);
     const state = await plainDirectory(child);
@@ -2173,7 +2386,7 @@ export class RunnerPool {
       live.controller.abort();
       live.markSettled();
     }
-    const removal = await removeLeaseDirectory(this.directory, record);
+    const removal = await removeLeaseDirectory(this.directory, record, this.material);
     if (!removal.safe) {
       const quarantined = this.quarantineRecord(record, `cancelled lease: ${removal.reason ?? 'unverified directory'}`);
       await this.publish(draft => {
@@ -2208,7 +2421,7 @@ export class RunnerPool {
     if (Buffer.byteLength(text, 'utf8') > MAX_JOURNAL_BYTES) {
       throw new WorkerError('pool_capacity', `The runner pool journal would exceed ${MAX_JOURNAL_BYTES} bytes.`);
     }
-    const validated = validateJournal(JSON.parse(text), this.directory, this.capacity);
+    const validated = validateJournal(JSON.parse(text), this.directory, this.capacity, this.material);
     // The journal's own parent must STILL be this exact plain pool directory:
     // a missing, renamed or junction-swapped parent could otherwise redirect
     // the atomic write (and its temp file) outside the pool.

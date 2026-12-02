@@ -71,11 +71,11 @@ const descriptions: Record<BoardToolName, string> = {
   subagent_task_create: 'Create a task in a team with acceptance criteria, dependencies and an optional assignee. Creating a task never starts a worker; reuse the same requestId when retrying.',
   subagent_task_get: 'Read one task, including state, assignees, dependencies, candidates, contracts and validations.',
   subagent_task_list: 'List tasks on this workspace folder’s board, optionally filtered by teamId. Returns one page: tasks plus nextOffset, which is null at the end. A page may hold fewer than limit items so one response stays bounded; follow nextOffset to read every task.',
-  subagent_task_update: 'Update a task as the coordinator: title, description, criteria, dependencies, assignment, agreed contracts, state or validations. expectedRevision must match the current revision.'
+  subagent_task_update: 'Update a task as the coordinator: title, description, criteria, dependencies, assignment, agreed contracts, state or validations. supersedeCandidates explicitly replaces active exact candidate refs while retaining history; only active latest refs need passing verdicts. expectedRevision must match the current revision.'
 };
 
-/** Every board tool is opt-in and record-only; the note keeps that explicit in the tool catalog. */
-const note = ' Opt-in: requires the machine setting codexSubagent.taskBoard.enabled. Board tools read and update durable board records only; they never dispatch workers, start inference, edit files or automatically accept work. Acceptance is always an explicit coordinator decision.';
+/** Every board tool is record-only; the note keeps that explicit in the tool catalog. */
+const note = ' Configurable and enabled by default: the User-only machine setting codexSubagent.taskBoard.enabled can only be turned off by an explicit User Settings disable, and repository settings are ignored. Board tools read and update durable board records only; they never dispatch workers, start inference, edit files or automatically accept work. Acceptance is always an explicit coordinator decision.';
 
 export function isBoardTool(name: string): name is BoardToolName {
   return Object.hasOwn(schemas, name);

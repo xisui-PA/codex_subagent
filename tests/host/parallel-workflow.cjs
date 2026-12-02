@@ -137,7 +137,9 @@ exports.run = async ({ api, repository }) => {
   const settings = vscode.workspace.getConfiguration('codexSubagent');
   const restore = [];
   try {
-    // --- extension API wiring: the User-level opt-ins are honored live -------
+    // --- extension API wiring: the User-level flags are honored live ---------
+    // Record each current value and set the flags explicitly, so this scenario
+    // behaves the same whatever the profile's defaults are.
     for (const key of ['taskBoard.enabled', 'isolatedViews.enabled', 'resources.enabled', 'isolatedViews.integration.enabled', 'taskBoard.messaging.enabled']) {
       const before = settings.get(key);
       restore.push([key, before]);
@@ -145,7 +147,7 @@ exports.run = async ({ api, repository }) => {
     }
     const health = JSON.parse((await api.invoke('subagent_health', {})).content[0].text);
     assert.equal(health.ready, true);
-    assert.equal(health.taskBoard.enabled, true, 'the activated extension honors the User opt-in live');
+    assert.equal(health.taskBoard.enabled, true, 'the activated extension honors the User flags live');
 
     // --- real workspace fixture: clean publication targets, one dirty draft --
     const folder = (vscode.workspace.workspaceFolders || [])[0];
@@ -225,6 +227,7 @@ exports.run = async ({ api, repository }) => {
       settings: () => ({ ...defaults, autoCompact: false, retries: 0, models: { [model.id]: { allowWrite: true, allowShell: true, numSessions: 8 } } }),
       taskBoardEnabled: () => true, isolatedViewsEnabled: () => true, integrationEnabled: () => true, messagingEnabled: () => true,
       resourcesEnabled: () => true, resources: () => ({ ...resourceDefaults, enabled: true }), resourceDirectory: path.join(storage, 'resources'),
+      runnerMaterialBase: () => storage,
       // Real physical runners: one slot, so nothing can silently run in parallel.
       runners: () => ({ enabled: true, capacity: 1, maxQueue: 4 }),
       files: {
@@ -702,8 +705,11 @@ exports.run = async ({ api, repository }) => {
       }
     }
   } finally {
+    // Restore exactly what this isolated profile held: a key that had NO User
+    // value is reset to `undefined` (the documented default), never to `false`,
+    // so this fixture cannot leave an explicit opt-out behind.
     for (const [key, value] of restore.reverse()) {
-      await settings.update(key, value === undefined ? false : value, vscode.ConfigurationTarget.Global).catch(() => undefined);
+      await settings.update(key, value, vscode.ConfigurationTarget.Global).catch(() => undefined);
     }
     await draftEditorCleanup();
   }

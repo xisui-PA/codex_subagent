@@ -33,20 +33,44 @@ exports.run = async () => {
     const health = JSON.parse((await api.invoke('subagent_health', {})).content[0].text);
     assert.equal(health.ready, true); assert.ok(health.capabilities.includes('read_file'));
     assert.ok(!health.capabilities.includes('write_file'));
-    // Task board: off by default, opt-in via the User-level setting only.
-    assert.equal(health.taskBoard.enabled, false, 'The task board must be off unless opted in');
-    const boardError = async name => JSON.parse((await api.invoke(name, { ownerId: 'host-smoke' })).content[0].text).error;
-    assert.match((await boardError('subagent_team_list')).code, /feature_disabled/, 'Disabled board calls must be refused');
-    // Mail is a separate opt-in on top of the board and is gated live on every call.
+    // Feature defaults: the manifest declares enabled defaults for all six flags
+    // and the storage ceiling in MB; the isolated host profile starts with no
+    // User override, so the live readers must resolve to those defaults.
+    const declared = manifest.contributes.configuration.properties;
+    const defaultOf = name => declared['codexSubagent.' + name].default;
+    for (const name of ['taskBoard.enabled', 'taskBoard.messaging.enabled', 'isolatedViews.enabled', 'isolatedViews.runners.enabled', 'isolatedViews.integration.enabled', 'resources.enabled']) {
+      assert.equal(defaultOf(name), true, name + ' must declare an enabled default');
+      assert.equal(vscode.workspace.getConfiguration('codexSubagent').get(name), true, name + ' must resolve to its default without a User override');
+    }
+    assert.equal(defaultOf('resources.storageMB'), 8192, 'the storage ceiling is advertised in MB');
+    // Without a User override the board and mail are live: absent means default.
+    assert.equal(health.taskBoard.enabled, true, 'The task board must be enabled by default without a User override');
     const unknownTeamId = randomUUID().replaceAll('-', '');
-    const mailList = async args => JSON.parse((await api.invoke('subagent_mailbox_list', { ownerId: 'host-smoke', ...args })).content[0].text);
-    assert.match((await mailList({ teamId: unknownTeamId })).error.code, /feature_disabled/, 'Mailbox calls must be refused while mail is off by default');
+    const boardCall = async (name, args) => JSON.parse((await api.invoke(name, { ownerId: 'host-smoke', ...args })).content[0].text);
+    const mailList = async args => boardCall('subagent_mailbox_list', { teamId: unknownTeamId, ...args });
+    assert.deepEqual((await boardCall('subagent_team_list')).teams, [], 'Board calls must answer by default');
+    assert.equal((await mailList()).error?.code, 'not_found', 'Default-enabled mailbox must reach the live lookup for an unknown team');
     const boardSetting = vscode.workspace.getConfiguration('codexSubagent');
-    await boardSetting.update('taskBoard.enabled', true, vscode.ConfigurationTarget.Global);
-    assert.equal(JSON.parse((await api.invoke('subagent_health', {})).content[0].text).taskBoard.enabled, true, 'The opt-in must reach the host live');
-    assert.match((await mailList({ teamId: unknownTeamId })).error.code, /feature_disabled/, 'The board opt-in alone must not enable mail');
-    const boardTeam = JSON.parse((await api.invoke('subagent_team_create', { ownerId: 'host-smoke', requestId: randomUUID(), name: 'Host smoke team', description: 'Host smoke board' })).content[0].text);
-    const boardTask = JSON.parse((await api.invoke('subagent_task_create', { ownerId: 'host-smoke', requestId: randomUUID(), teamId: boardTeam.id, title: 'Host smoke task', description: 'Host smoke work', acceptanceCriteria: ['literal <script> criterion'] })).content[0].text);
+    // Explicit User false opts out: the board refuses every call again and the
+    // board flag alone cannot carry mail.
+    await boardSetting.update('taskBoard.enabled', false, vscode.ConfigurationTarget.Global);
+    await boardSetting.update('taskBoard.messaging.enabled', false, vscode.ConfigurationTarget.Global);
+    try {
+      assert.equal(JSON.parse((await api.invoke('subagent_health', {})).content[0].text).taskBoard.enabled, false, 'The explicit User opt-out must reach the host live');
+      assert.match((await boardCall('subagent_team_list')).error.code, /feature_disabled/, 'A User-disabled board must refuse calls');
+      assert.match((await mailList()).error.code, /feature_disabled/, 'A User-disabled mailbox must refuse calls');
+    } finally {
+      await boardSetting.update('taskBoard.enabled', undefined, vscode.ConfigurationTarget.Global);
+    }
+    // Re-enabling the board while mail stays explicitly false proves the child
+    // disable is honored: board calls answer, mail stays refused.
+    assert.equal(JSON.parse((await api.invoke('subagent_health', {})).content[0].text).taskBoard.enabled, true, 'The re-enabled board must reach the host live');
+    assert.deepEqual((await boardCall('subagent_team_list')).teams, [], 'The re-enabled board must answer');
+    assert.match((await mailList()).error.code, /feature_disabled/, 'Mail must stay refused while its own setting is explicitly false');
+    await boardSetting.update('taskBoard.messaging.enabled', undefined, vscode.ConfigurationTarget.Global);
+    assert.equal((await mailList()).error?.code, 'not_found', 'Removing the explicit false restores the default-enabled live mailbox lookup');
+    const boardTeam = await boardCall('subagent_team_create', { requestId: randomUUID(), name: 'Host smoke team', description: 'Host smoke board' });
+    const boardTask = await boardCall('subagent_task_create', { requestId: randomUUID(), teamId: boardTeam.id, title: 'Host smoke task', description: 'Host smoke work', acceptanceCriteria: ['literal <script> criterion'] });
     await vscode.commands.executeCommand('codexSubagent.openBoardRecord', { workspaceRoot: await fs.realpath(process.env.CODEX_TEST_WORKSPACE), teamId: boardTeam.id, taskId: boardTask.id });
     const record = vscode.window.activeTextEditor.document;
     assert.equal(record.uri.scheme, 'codex-task-board-record', 'Full records open through the read-only board scheme');
@@ -55,11 +79,10 @@ exports.run = async () => {
     assert.deepEqual(recordJson.task.acceptanceCriteria, ['literal <script> criterion'], 'Full criteria stay literal in the record');
     assert.equal(recordJson.task.history.lastSequence >= 1, true, 'The full record keeps its transition history');
     assert.equal(recordJson.team.coordinatorOwnerId, 'host-smoke', 'The record came from the trusted coordinator identity');
-    // Mail turns on live from the User setting: the coordinator reads a fresh
-    // team immediately, with an empty page and the initial cursor.
-    await boardSetting.update('taskBoard.messaging.enabled', true, vscode.ConfigurationTarget.Global);
+    // Mail reads live from the User setting: the coordinator reads the fresh team
+    // immediately, with an empty page and the initial cursor.
     const mailPage = await mailList({ teamId: boardTeam.id });
-    assert.equal(mailPage.error, undefined, 'Mailbox reads must answer live once the User opt-in is set');
+    assert.equal(mailPage.error, undefined, 'Mailbox reads must answer live while mail is enabled');
     assert.equal(mailPage.teamId, boardTeam.id);
     assert.deepEqual(mailPage.messages, [], 'A freshly created team has no mail');
     assert.equal(mailPage.nextCursor, 0, 'A fresh mailbox starts at cursor 0');
@@ -73,11 +96,20 @@ exports.run = async () => {
       assert.match((await mailList({ teamId: boardTeam.id })).error.code, /feature_disabled/, 'A workspace override must not activate mail');
     } finally {
       await fs.rm(path.dirname(workspaceSettings), { recursive: true, force: true });
-      await boardSetting.update('taskBoard.messaging.enabled', false, vscode.ConfigurationTarget.Global);
+      await boardSetting.update('taskBoard.messaging.enabled', undefined, vscode.ConfigurationTarget.Global);
     }
+    // A User-level disable still wins over a repository that names the flag true.
     await boardSetting.update('taskBoard.enabled', false, vscode.ConfigurationTarget.Global);
-    const afterDisable = JSON.parse((await api.invoke('subagent_task_get', { ownerId: 'host-smoke', id: boardTask.id })).content[0].text).error;
-    assert.match(afterDisable.code, /feature_disabled/, 'Disabling must refuse board calls again');
+    await fs.mkdir(path.dirname(workspaceSettings), { recursive: true });
+    await fs.writeFile(workspaceSettings, JSON.stringify({ 'codexSubagent.taskBoard.enabled': true }));
+    try {
+      assert.equal(JSON.parse((await api.invoke('subagent_health', {})).content[0].text).taskBoard.enabled, false, 'A repository true must not override the User opt-out');
+      assert.match((await boardCall('subagent_task_get', { id: boardTask.id })).error.code, /feature_disabled/, 'Disabling must refuse board calls again');
+    } finally {
+      await fs.rm(path.dirname(workspaceSettings), { recursive: true, force: true });
+      await boardSetting.update('taskBoard.enabled', undefined, vscode.ConfigurationTarget.Global);
+    }
+    assert.equal(JSON.parse((await api.invoke('subagent_health', {})).content[0].text).taskBoard.enabled, true, 'The isolated profile is back to the default-enabled board');
     await vscode.workspace.getConfiguration('codexSubagent').update('models', { fake: { allowWrite: true } }, vscode.ConfigurationTarget.Global);
     assert.ok(JSON.parse((await api.invoke('subagent_health', {})).content[0].text).capabilities.includes('write_file'));
     await vscode.workspace.getConfiguration('codexSubagent').update('models', {}, vscode.ConfigurationTarget.Global);

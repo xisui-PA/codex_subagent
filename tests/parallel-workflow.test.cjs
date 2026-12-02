@@ -238,6 +238,7 @@ async function startFlow(t, captured, fault = null) {
     await fs.writeFile(path.join(root, name), text);
   }
   const options = {
+    runnerMaterialBase: () => base,
     storage: path.join(base, 'storage'), registry: path.join(base, 'bridges'), roots: [root], identity: `folder:${root}`,
     provider: {
       models: async () => [model], countTokens: async () => 10,
@@ -604,6 +605,11 @@ test('two governed producers agree an interface, a consumer composes their seed 
   const sealA = toolResult(await turn(producerA.id, 'a-seal', seal('a-seal', 1)), 'seal_submission');
   assert.equal(sealA.revision, 1);
   assert.equal(sealA.snapshotId, baseSnapshot.id);
+  const privateSession = await call('ui_session', { id: producerA.id });
+  assert.equal(privateSession.workflow.sealedRevision, 1);
+  assert.equal(privateSession.workflow.files.some(file => file.path === 'add.cjs'), true);
+  const privateDiff = await call('ui_private_diff', { id: producerA.id, submissionId: sealA.id, path: 'add.cjs' });
+  assert.equal(privateDiff.before, ADD_BASE); assert.equal(privateDiff.after, ADD_CHANGED);
   const sealP = toolResult(await turn(peerWorker.id, 'p-seal', seal('p-seal', 1)), 'seal_submission');
   assert.equal(sealP.revision, 1);
   assert.equal(sealP.snapshotId, baseSnapshot.id);
@@ -731,6 +737,8 @@ test('two governed producers agree an interface, a consumer composes their seed 
     validationCommands: [AGREED]
   });
   assert.equal(publishing.status, 'ready', JSON.stringify(publishing.failure));
+  assert.equal(publishing.publicationPreflight.advisory, true);
+  assert.equal(publishing.publicationPreflight.canApply, true, JSON.stringify(publishing.publicationPreflight));
   assert.equal(publishing.seedOnly, false);
   assert.deepEqual(publishing.requirements.sources.map(source => source.taskId), [taskB.id], 'the selected output is B');
   assert.deepEqual(publishing.requirements.sources.map(source => source.evidence), [[evidenceB]]);

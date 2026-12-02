@@ -71,6 +71,13 @@ export interface RuntimeOptions {
   resources?: () => ResourceConfig;
   /** Internal test seam; never configurable by a checkout or an MCP caller. */
   resourceDirectory?: string;
+  /**
+   * Internal test seam for the per-user runner material base, forwarded verbatim.
+   * Absent keeps the production rule (Windows and an absolute LOCALAPPDATA), and
+   * returning undefined keeps the legacy layout, so a fixture never materializes
+   * into the real user profile. Never configurable by a checkout or an MCP caller.
+   */
+  runnerMaterialBase?: () => string | undefined;
   /** Fresh owning-window dirty document enumeration, queried at each capture boundary. */
   openDocuments?: () => OpenDocument[];
   /** All file-backed and associated untitled buffers in the owning window, including clean ones. */
@@ -674,6 +681,7 @@ export class WorkerBroker {
     // shell switch and the approval surface are forwarded, not copied, so a
     // live revocation is seen by every runner decision point.
     runners: this.options.runners,
+    runnerMaterialBase: this.options.runnerMaterialBase,
     // Integration is a separate, live User-scope opt-in over the same parent
     // flags; publication documents are forwarded, never copied, so an absent
     // enumeration keeps apply failing closed.
@@ -1314,32 +1322,33 @@ export class WorkerBroker {
         .filter(session => session.isolatedView !== undefined && seedSnapshotIds.includes(session.isolatedView.snapshotId))
         .map(session => session.id);
       const scope = { teamId, taskId, workerId: task?.assigneeWorkerId ?? undefined, workerIds: [] as string[] };
-      const ack = await this.storageOperation(local, boardStorageReservation('work'), async () => {
-        return await local.isolation.withIntegrationScope(context.ownerId, teamId, async attempts => {
-          const blockers = integrationDeleteBlockers(attempts, { teamId, taskId });
-          if (blockers.length) {
-            const named = blockers.slice(0, 8).map(attempt => `${attempt.id} (${attempt.status})`).join(', ');
-            throw new WorkerError('integration_busy', `Team ${teamId} still has ${blockers.length} unfinished integration attempt(s): ${named}. Release ${blockers.length === 1 ? 'it' : 'them'} with subagent_integration release before deleting; no attempt or pin is released automatically.`);
-          }
-          // Only attempts that still hold this team/task and are not explicitly
-          // settled can attach a worker to this deletion. An idle ready attempt
-          // therefore adds nothing of its own; a LIVE worker on its derived seed
-          // does, including one whose own task is a different task.
-          const associated = attempts.filter(attempt => attempt.status !== 'released' && attempt.status !== 'abandoned'
+      const ack = await this.storageOperation(local, boardStorageReservation('work'), async () => local.isolation.withIntegrationScope(context.ownerId, teamId, async attempts => {
+        const blockers = integrationDeleteBlockers(attempts, { teamId, taskId });
+        if (blockers.length) {
+          const named = blockers.slice(0, 8).map(attempt => `${attempt.id} (${attempt.status})`).join(', ');
+          throw new WorkerError('integration_busy', `Team ${teamId} still has ${blockers.length} unfinished integration attempt(s): ${named}. Release ${blockers.length === 1 ? 'it' : 'them'} with subagent_integration release before deleting; no attempt or pin is released automatically.`);
+        }
+        // Only attempts that still hold this team/task and are not explicitly
+        // settled can attach a worker to this deletion. An idle ready attempt
+        // therefore adds nothing of its own; a LIVE worker on its derived seed
+        // does, including one whose own task is a different task.
+        const associated = attempts.filter(attempt => attempt.status !== 'released' && attempt.status !== 'abandoned'
             && (taskId === undefined || attempt.taskIds.includes(taskId)));
-          scope.workerIds = [...new Set([...base, ...boundTo(associated.flatMap(attempt => attempt.seedSnapshotIds))])];
-          // The lifecycle reservation refuses a governed startup, a still-held
-          // model admission or in-flight inference of any named worker, and it is
-          // taken BEFORE the engine fence so nothing can start meanwhile.
-          const release = local.lifecycle.reserveBoardDelete({ teamId, taskId, workerIds: scope.workerIds });
-          try {
-            await local.isolation.assertTeamRunnersIdle(teamId);
-            return await local.engine.withDeletionFence(scope, remove);
-          } finally {
-            release();
+        scope.workerIds = [...new Set([...base, ...boundTo(associated.flatMap(attempt => attempt.seedSnapshotIds))])];
+        // The lifecycle reservation refuses a governed startup, a still-held
+        // model admission or in-flight inference of any named worker, and it is
+        // taken BEFORE the engine fence so nothing can start meanwhile.
+        const release = local.lifecycle.reserveBoardDelete({ teamId, taskId, workerIds: scope.workerIds });
+        try {
+          await local.isolation.assertTeamRunnersIdle(teamId);
+          if (!deletingTask) {
+            await local.isolation.assertTeamResourcesReleased(context.ownerId, teamId);
           }
-        });
-      }, signal, false, 'work');
+          return await local.engine.withDeletionFence(scope, remove);
+        } finally {
+          release();
+        }
+      }), signal, false, 'work');
       this.options.onChange();
       return respond(ack);
     }
@@ -1536,7 +1545,22 @@ export class WorkerBroker {
         return result;
       }
       if (name === 'ui_session') {
-        const a = z.object({ id: identifier }).strict().parse(args); return respond({ ...engine.session(a.id), storeDirectory: store.directory });
+        const a = z.object({ id: identifier }).strict().parse(args);
+        const session = engine.session(a.id);
+        let workflow: unknown;
+        if (session.isolatedView) {
+          try {
+            const policy = (await this.resources.status(0, 1) as { policy: { runnerCapacity: number; serviceReserve: number } }).policy;
+            workflow = await route.local.isolation.workerReview(session, policy);
+          } catch (error) {
+            workflow = { unavailable: failure(error).message };
+          }
+        }
+        return respond({ ...session, storeDirectory: store.directory, ...(workflow ? { workflow } : {}) });
+      }
+      if (name === 'ui_private_diff') {
+        const a = z.object({ id: identifier, submissionId: z.string().regex(/^[a-f0-9]{64}$/), path: z.string().min(1).max(4096) }).strict().parse(args);
+        return respond(await route.local.isolation.workerDiff(engine.session(a.id), a.submissionId, a.path));
       }
       if (name === 'ui_change') {
         const a = z.object({ id: identifier, changeId: changeIdentifier }).strict().parse(args); return respond(await store.readChange(a.id, a.changeId));

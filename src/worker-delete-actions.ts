@@ -271,7 +271,7 @@ export function workerDeleteChoices(workers: readonly WorkerDeleteTarget[]): Wor
   });
 }
 
-const oneLine = (value: string): string => value.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 120);
+const oneLine = (value: string): string => value.replace(/\p{Cc}+/gu, ' ').trim().slice(0, 120);
 /** Bounded per-item previews; a long batch is summarized by count instead. */
 const PREVIEW_LIMIT = 5;
 

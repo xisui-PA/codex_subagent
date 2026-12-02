@@ -70,6 +70,7 @@ async function fixture(t, options = {}) {
     }
   };
   const config = {
+    runnerMaterialBase: () => base,
     storage: path.join(base, 'storage'), registry: path.join(base, 'bridges'), roots: [root, other], identity: `folder:${root}`,
     provider,
     settings: () => ({ ...defaults, autoCompact: false, retries: 0, models: { [model.id]: { allowWrite: true, allowShell: true, numSessions: 4 } } }),
@@ -182,7 +183,8 @@ test('a UI-supplied actor, an unknown field or a missing revision is rejected wi
   ]) {
     assert.equal((await f.rejected('ui_board_delete_task', args))?.code, 'invalid_arguments');
   }
-  const { expectedRevision, ...missing } = good;
+  const missing = { ...good };
+  delete missing.expectedRevision;
   assert.equal((await f.rejected('ui_board_delete_task', missing))?.code, 'invalid_arguments');
   assert.equal((await f.rejected('ui_board_delete_team', { ...deleteTeam(team.id, team.revision), ownerId: OWNER }))?.code, 'invalid_arguments');
 
@@ -799,7 +801,7 @@ test('a live runner lease blocks task and team deletion until the approval settl
 
   assert.equal((await f.call('ui_board_delete_task', deleteTask(joined.id, task.id, task.revision))).kind, 'task_deleted');
   const current = await f.call('subagent_team_get', { ownerId: OWNER, id: joined.id });
-  assert.equal((await f.call('ui_board_delete_team', deleteTeam(joined.id, current.revision))).kind, 'team_deleted');
+  assert.equal((await f.rejected('ui_board_delete_team', deleteTeam(joined.id, current.revision))).code, 'team_resources_retained');
 });
 
 test('preparation derives the owner, revision and epoch-correct request id without writing', async t => {
@@ -926,4 +928,38 @@ test('a dependent task blocks deletion through the route with its id and title p
   const teamBlocked = await f.rejected('ui_board_delete_team', deleteTeam(team.id, team.revision));
   assert.equal(teamBlocked?.code, 'team_has_tasks');
   assert.match(teamBlocked.message, new RegExp(provider.id));
+});
+
+
+test('team deletion keeps snapshot administration until explicit release and cleanup', async t => {
+  const f = await fixture(t, { views: true });
+  const team = await f.call('subagent_team_create', { ownerId: OWNER, requestId: 'retain-team', name: 'Retained', description: '' });
+  const snapshot = await f.call('subagent_snapshot_create', { ownerId: OWNER, teamId: team.id, requestId: 'retain-snapshot' });
+  const blocked = await f.rejected('ui_board_delete_team', deleteTeam(team.id, team.revision, 'retained-delete'));
+  assert.equal(blocked.code, 'team_resources_retained');
+  assert.match(blocked.message, /subagent_view_release/);
+  const status = await f.call('subagent_view_status', { ownerId: OWNER, teamId: team.id, kind: 'snapshots', offset: 0, limit: 20 });
+  assert.equal(status.items[0].id, snapshot.id, 'authorization still exists after refusal');
+  await f.call('subagent_view_release', { ownerId: OWNER, teamId: team.id, requestId: 'release-snapshot', kind: 'snapshot', id: snapshot.id });
+  await f.call('subagent_view_cleanup', { ownerId: OWNER, teamId: team.id, requestId: 'collect-snapshot' });
+  assert.equal((await f.call('ui_board_delete_team', deleteTeam(team.id, team.revision, 'delete-released'))).kind, 'team_deleted');
+});
+
+test('board-only evidence pins block team deletion and remain releasable', async t => {
+  const f = await fixture(t, { views: false });
+  const team = await f.call('subagent_team_create', { ownerId: OWNER, requestId: 'pin-team', name: 'Pins', description: '' });
+  const pin = { ownerId: OWNER, teamId: team.id, name: 'retained report', uri: 'mem:report/1' };
+  await f.call('subagent_evidence_retention', { ...pin, action: 'pin' });
+  assert.equal((await f.rejected('ui_board_delete_team', deleteTeam(team.id, team.revision, 'delete-pinned'))).code, 'team_resources_retained');
+  await f.call('subagent_evidence_retention', { ...pin, action: 'release' });
+  assert.equal((await f.call('ui_board_delete_team', deleteTeam(team.id, team.revision, 'delete-unpinned'))).kind, 'team_deleted');
+});
+
+test('a held team deletion fence refuses new private captures and evidence adoption', async t => {
+  const f = await fixture(t, { views: true });
+  const team = await f.call('subagent_team_create', { ownerId: OWNER, requestId: 'fenced-team', name: 'Fence', description: '' });
+  await f.local.isolation.withIntegrationScope(OWNER, team.id, async () => {
+    assert.equal((await f.rejected('subagent_snapshot_create', { ownerId: OWNER, teamId: team.id, requestId: 'fenced-capture' })).code, 'board_deleting');
+    assert.equal((await f.rejected('subagent_evidence_retention', { ownerId: OWNER, teamId: team.id, name: 'late', uri: 'mem:late', action: 'pin' })).code, 'board_deleting');
+  });
 });

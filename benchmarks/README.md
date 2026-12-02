@@ -119,7 +119,7 @@ So a default run measures a real queueing workflow, and `queue.samples` /
 Raising a limit is **not** presented here as a remedy. Concurrency is governed
 by the configured service reserve, so measure what the reserve actually leaves at
 this root and in the aggregate before changing anything. A higher `--capacity`
-is also unproven: `--capacity 3` was attempted and failed - see
+was previously unproven: the historical `--capacity 3` failure is recorded in
 [Capacity 3 failure](#capacity-3-failure).
 
 ## What one run does
@@ -404,8 +404,13 @@ Fresh-copy proof held in every lease: `fresh.before: true`,
   [Attempted `--capacity 3` run](#capacity-3-failure)
   below. No units-per-second, speedup or comparison figure exists for it.
 - These are workflow-machinery measurements only: **not** a model-inference or
-  network benchmark, and **not** a claim that all workflow tests pass. All feature
-  opt-ins remain `false` by default and no production limit was changed.
+  network benchmark, and **not** a claim that all workflow tests pass. As
+  recorded on 2026-11-23, the runs above executed while every parallel-workflow
+  feature flag still defaulted to `false` and were explicitly enabled for the
+  benchmark; that disabled default is a dated fact about those runs, and no
+  production limit was changed. The current default is enabled (see the
+  December 1 follow-up below); these historical numbers were not re-measured
+  under it and are not claimed as newly passed validation.
 
 ### Wrapper limitation on the default run
 
@@ -454,7 +459,7 @@ node benchmarks/parallel-workflow.cjs --files 600 --file-bytes 4096 --workers 4 
 
 Mark this as an **observed Windows concurrent teardown/accounting failure** and a
 **release concern**; live POSIX evidence is unavailable, and every affected
-activation path remains experimental and opt-in.
+activation path remains experimental and configurable.
 
 The captured stack covers only `settle` -> `runBenchmark`, so it alone cannot
 attribute the failure to one mechanism. A read-only review of the durable
@@ -485,3 +490,44 @@ Local artifacts (generated locally, not guaranteed to exist in a checkout):
 | `.artifacts/step7/benchmark-parallel-pool-no-baseline.json` (raw run JSON) | `2CE5798051C9551EA0AB0BD39A142584B024084BE035F524E42A1D6C5BBB34E7` |
 | `.artifacts/step7/benchmark-parallel-pool-no-baseline.log` (full run log) | `997FDF0C31BD2AB2CDC6A647BCAFD2C9C2F33479387C7C02A590DFAC7A88C87B` |
 | `.artifacts/step7/windows-eperm-origin-review.json` (read-only origin review) | `90A91BF1FB9CF6EC60A617AD4E3100EBFBF5093D7D0761AF16752D8D703C8F7D` |
+
+## Real repository companion (December 1 follow-up)
+
+`repository-concurrency.cjs` copies the current extension sources, lockfile and
+tests into a temporary project. Three governed workers share one snapshot and
+run real offline `npm ci`, TypeScript compilation and complementary focused
+suites. Every command proves dependencies and build output were absent first.
+Capacity remains 3 with the default service reserve: the configured work ceiling
+is 2. Actual command overlap is calculated from driver timestamps rather than
+inferred from configuration. The default run also measures a sequential baseline.
+
+```sh
+npm ci
+npm run build:test
+node benchmarks/repository-concurrency.cjs --json-out .artifacts/repository-concurrency.json
+# A prepared npm cache can be selected explicitly; installed trees are never copied.
+node benchmarks/repository-concurrency.cjs --baseline none --cache-source /path/to/npm-cache --json-out .artifacts/repository-concurrency.json
+```
+
+The report includes input-file hashes, script hash, lockfile hash, command results,
+installed bytes, observed overlap and baseline timing. Cache preparation is
+reported separately. Models and approvals are scripted, so these are workflow
+measurements. The synthetic benchmark above separately covers integration and
+publication. A failed run retains its temporary namespace for diagnosis; a passed
+run removes it unless `--keep` is set. Result URIs copied into the report are
+historical evidence when that temporary namespace is removed.
+
+Metadata adoption runs after all peer commands and checkpoints drain because
+fresh evidence-pin admission is nonblocking and may refuse during a sibling's
+storage-accounting fence. No production budget is raised to avoid that refusal.
+See the December 1 verification follow-up for measured results and remaining
+platform limits; the historical failed runs above are not relabeled as passes.
+
+The companion's `--profile validation` default adds fuller integration, board
+and runner suites to exercise meaningful validation work. `--profile quick`
+measures short checks and can expose overhead without establishing real command
+overlap. Files within each command run serially; separate workers use the bounded
+pool. Per-command timeout remains 120 seconds; the scripted fixture turn budget
+is 360 seconds so its admission and checkpoint work can drain. The December 1
+[verification follow-up](../docs/parallel-workflow-verification.md#review-remediation-follow-up-2026-12-01)
+records both the successful overlap measurement and the quick-profile slowdown.

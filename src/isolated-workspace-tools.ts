@@ -150,7 +150,7 @@ export class IsolatedWorkspaceTools implements WorkspaceTools {
     // command stays visible and every call reports isolated_shell_unavailable.
     // A real runner is offered only to a writable worker while it is usable.
     const descriptions: Record<FileToolName, string> = {
-      read_file: 'Read UTF-8 content from this private revision; returns its full raw SHA-256 and line endings.',
+      read_file: 'Read UTF-8 content in CHARACTER pages (offset/limit are not lines); use nextOffset. Returns the full raw SHA-256 and line endings.',
       list_files: 'List the merged snapshot and private changes, including deletions and renames, with pagination.',
       search_files: 'Search literal text in this merged revision. Reports bounded traversal and unsupported or binary files.',
       write_file: 'Write only to the private overlay. Requires the current raw expectedHash, or new for an absent file.',
@@ -159,7 +159,7 @@ export class IsolatedWorkspaceTools implements WorkspaceTools {
       delete_file: 'Delete a private-view file only when its full raw hash matches expectedHash.',
       rename_file: 'Rename a private-view file without copying its bytes. Requires the current raw hash and an absent destination.',
       run_command: offered
-        ? 'Run one shell command in a private materialized copy of this exact revision after approval. Changed files are imported back into this private overlay; the main workspace is never modified. Output is bounded and the command is never replayed.'
+        ? 'Run one shell command in a fresh private materialized copy of this exact revision after approval. Keep the initial materialized cwd and use relative paths. Dependencies and build outputs are not reused between calls: combine setup, build, tests and generated-output cleanup in one command. Changed files are imported back into this private overlay; the main workspace is never modified. Output is bounded and the command is never replayed.'
         : 'Unavailable: shell execution for isolated workers requires User Settings codexSubagent.isolatedViews.runners.enabled, a writable shell-enabled model and command approval. It never executes in the main workspace.'
     };
     return (Object.keys(fileToolSchemas) as FileToolName[]).filter(name =>

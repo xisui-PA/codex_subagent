@@ -521,6 +521,7 @@ function makeHost(root, storeDir) {
     guard: () => undefined,
     canWrite: () => true,
     settings: () => ({ models: {} }),
+    runnerMaterialBase: () => path.dirname(storeDir),
     runners: () => ({ enabled: true, capacity: 1, maxQueue: 1 })
   });
 }

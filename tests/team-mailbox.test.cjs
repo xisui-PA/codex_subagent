@@ -865,7 +865,11 @@ test('refuses an older schema-1 document without migrating, rewriting or deletin
     ttlMs: current.ttlMs,
     lastSequence: current.lastSequence,
     prunedThrough: current.prunedThrough,
-    messages: current.messages.map(({ teamSequence, ...rest }) => rest),
+    messages: current.messages.map(message => {
+      const rest = { ...message };
+      delete rest.teamSequence;
+      return rest;
+    }),
     requests: current.requests
   };
   const text = JSON.stringify(older);
@@ -978,7 +982,11 @@ test('refuses malformed per-team schemas without repairing or rewriting them', a
   const stamped = base();
   delete stamped.messages[0].teamSequence;
   await refuses('a schema-2 record without its team ordinal', stamped);
-  const legacyWithTeams = { ...base(), schema: 1, messages: base().messages.map(({ teamSequence, ...rest }) => rest) };
+  const legacyWithTeams = { ...base(), schema: 1, messages: base().messages.map(message => {
+      const rest = { ...message };
+      delete rest.teamSequence;
+      return rest;
+    }) };
   await refuses('a schema-1 document carrying schema-2 counters', legacyWithTeams);
 
   // A counter must be reachable from the internal root history: no per-team

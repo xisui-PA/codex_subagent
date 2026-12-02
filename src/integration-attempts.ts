@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { TaskBoard } from './task-board';
 import type { BoardTask, Ref, Team } from './task-board-types';
-import { refSchema } from './task-board-types';
+import { activeCandidateRefs, refSchema } from './task-board-types';
 import type { Session } from './types';
 import { WorkerError } from './types';
 import { atomicWrite, digest, Mutex } from './storage';
@@ -1040,6 +1040,19 @@ export class IntegrationAttempts {
    * byte-identical.
    */
   private async requireAncestryProof(attempt: Attempt, authorize: () => void, record = true): Promise<void> {
+    // A frozen attempt cannot authorize NEW decisions after a producer explicitly
+    // retires its candidate. Exact receipt replays return before this gate, and
+    // proof-only recovery of an already-entered publication must still drain.
+    if (record) {
+      const board = await this.ports.board();
+      for (const source of attempt.requirements.sources) {
+        authorize();
+        const task = board.getTask({ kind: 'coordinator', ownerId: attempt.ownerId }, source.taskId);
+        if (task.teamId !== attempt.teamId || !activeCandidateRefs(task).some(ref => sameRef(ref, source.artifact))) {
+          throw new WorkerError('candidate_mismatch', 'An integration source is no longer an active latest candidate. Release this attempt and begin with the current exact refs.');
+        }
+      }
+    }
     if (attempt.ancestryVerified === true) {
       return;
     }
@@ -2047,7 +2060,7 @@ export class IntegrationAttempts {
           ? `Task ${task.id} is ${task.state}; every producer of a consumer seed must already be accepted.`
           : `Task ${task.id} is ${task.state}; a source must be submitted, validating or accepted.`);
       }
-      if (!task.candidates.some(candidate => sameRef(candidate, source.artifact))) {
+      if (!activeCandidateRefs(task).some(candidate => sameRef(candidate, source.artifact))) {
         throw new WorkerError('candidate_mismatch', `Task ${task.id} has no current candidate with the exact id, version and URI of the selected artifact.`);
       }
       const producer = this.producerOf(task, team, action.ownerId);
@@ -2287,7 +2300,7 @@ export class IntegrationAttempts {
       }
       // The dependency task must still be accepted with the EXACT artifact the
       // older requirement consumed; a newer candidate is never inherited.
-      if (task.state !== 'accepted' || !task.candidates.some(candidate => sameRef(candidate, requirement.artifact))) {
+      if (task.state !== 'accepted' || !activeCandidateRefs(task).some(candidate => sameRef(candidate, requirement.artifact))) {
         continue;
       }
       return {

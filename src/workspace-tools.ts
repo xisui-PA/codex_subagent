@@ -8,7 +8,7 @@ import { abortable } from './async';
 import { ChangeContent, Session, Tool, WorkerError, WorkspaceTools } from './types';
 
 const schemas = {
-  read_file: z.object({ path: z.string().min(1), offset: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(100_000).default(20_000) }).strict(),
+  read_file: z.object({ path: z.string().min(1), offset: z.number().int().min(0).default(0).describe('Zero-based CHARACTER offset, not a line number. Continue with returned nextOffset.'), limit: z.number().int().min(1).max(100_000).default(20_000).describe('Maximum CHARACTER count, not a line count.') }).strict(),
   list_files: z.object({ path: z.string().default('.'), offset: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(500).default(100) }).strict(),
   search_files: z.object({ query: z.string().min(1).max(1000), path: z.string().default('.'), limit: z.number().int().min(1).max(200).default(50) }).strict(),
   write_file: z.object({ path: z.string().min(1), content: z.string().max(500_000), expectedHash: z.string().regex(/^[a-f0-9]{64}$/).or(z.literal('new')) }).strict(),

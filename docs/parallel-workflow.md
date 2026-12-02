@@ -1,15 +1,18 @@
-# Parallel workflow (opt-in, experimental)
+# Parallel workflow (configurable, default-enabled, experimental)
 
 Operating protocol for one coordinator that runs several workers at once and for
-the workers it starts. Every surface named here is implemented behind an opt-in
-User setting; treat the workflow as experimental because end-to-end and platform
-checks are not complete, and do not report a guideline as verified capability. The linked documents carry the per-tool detail, limits and
+the workers it starts. Every surface named here is implemented behind a
+User-scoped feature flag that is enabled by default and can be turned off only
+by your explicit User Settings choice; treat the workflow as experimental
+because end-to-end and platform checks are not complete, and do not report a
+guideline as verified capability. The linked documents carry the per-tool detail, limits and
 recovery rules, so this guide stays a protocol rather than a second reference.
 
 ## Flags and scope
 
-All flags below are User (machine) scope, default `false`, and read live; a
-repository setting cannot enable or widen them.
+All flags below are User (machine) scope, default `true`, and read live; a
+repository setting cannot enable or disable them. Only an explicit User
+Settings change turns one off.
 
 - `codexSubagent.taskBoard.enabled` – teams, tasks, dependencies, candidates,
   validations and the **Task Board** view.
@@ -24,17 +27,21 @@ repository setting cannot enable or widen them.
 - `codexSubagent.taskBoard.messaging.enabled` – durable team mail (requires the
   board).
 
-Enable only what the plan uses and leave the rest off. With a flag off, the
+Keep the flags at their default-enabled values unless an explicit User
+preference or the task itself requires disabling one; do not prescribe
+unnecessary opt-outs. With a flag explicitly off, the
 tools stay discoverable and calls that need the missing capability are refused
 (`feature_disabled`, or `isolated_shell_unavailable` for a bound `run_command`),
 and no new storage or execution is created. Existing recorded runner state is
 not frozen by that: `subagent_runner_status`, `subagent_runner_result` and
 `subagent_runner_cleanup` stay usable with the parent board and view flags on,
 without the execution flag and without approval UI. Behaviour that does not
-depend on these flags is unchanged with all of them off: legacy
+depend on these flags is unchanged with all of them off: ordinary standalone
 `subagent_spawn`, send, resume, cancel and discard, the legacy workspace shell
-and its grants, transcripts, archives and previews. A bound worker never falls
-back to live files or the legacy shell.
+and its grants, transcripts, archives and previews. Ordinary standalone spawn is
+still an ordinary worker. The defaults being on never means automatic work: no
+dispatch, acceptance or apply happens on its own and command approval is never
+inherited. A bound worker never falls back to live files or the legacy shell.
 
 A physical command needs `workspace-write`, an enabled model whose policy allows
 writes and shell, and authorization under the isolated grant that currently
@@ -105,7 +112,7 @@ snapshot, binding. Capture the snapshot only after the team exists, because
   started` (`cancelled` leaves it stopped). `lane` is one of `work`,
   `validation`, `integration` and only reserves capacity. The task itself stays
   `ready`; the worker moves it to `in_progress` as its own board update.
-- **Board + views only.** Create and assign the task explicitly, then
+- **Board + views.** Create and assign the task explicitly, then
   `subagent_view_bind` an already stopped, owned team member to the snapshot, and
   resume it. Binding never starts inference.
 - **There is no general deferred-spawn API.** `subagent_spawn` always starts its
@@ -204,8 +211,8 @@ Retention depends on which capability is running.
   inference and tool execution is narrower: only a GOVERNED worker (created by
   create-bind-start, which requires `resources.enabled`, and carrying a durable
   startup record) is stopped by task readiness and terminal states before a turn
-  and again during admission. A worker bound with only the board and view flags through
-  `subagent_view_bind` (isolated mode, no startup record, resources off) has no
+  and again during admission. A worker bound outside governed startup with
+  `subagent_view_bind` (isolated mode, no startup record) has no
   such check, so its private `write_file` can still succeed while its task
   carries a blocker. The coordinator therefore must withhold send, resume and
   dispatch on a non-governed worker itself instead of relying on the board to
@@ -242,12 +249,20 @@ Retention depends on which capability is running.
   earlier candidate artifact and history, record the real failed verdict and the
   `failed` state, then move `failed → ready` with the reassignment and continue
   from `in_progress`. Never mark successful work `failed` merely to hand it off.
+  A rework transition that clears the current verdicts archives them instead:
+  the exact outcome, note, time and `resultRef` move into the task's
+  `validationHistory` (bounded separately to 64, insert order, never trimmed).
+  The archive is audit only, so re-validate and record a fresh verdict after
+  rework even for the same candidate version; an archive that would exceed 64
+  refuses the rework atomically, so plan a new task rather than losing history.
 - **Iterate before committing a candidate.** Keep early checkpoints as sealed
   refs and progress text, and record a board candidate only once you are choosing
-  what to review. If distinct failed ids are already recorded and no passing later
-  version can supersede them, do not force acceptance: leave that task accurately
-  `failed` or `cancelled` with its histories retained, and create a fresh task for
-  the final review from the sealed submission you actually want to stand behind.
+  what to review. For a corrected managed seal with a new ID, the coordinator may
+  submit `supersedeCandidates: [{previous: Ref, replacement: Ref}]`. Both exact
+  refs must already be active latest candidates. This appends a decision without
+  deleting either identity or inventing a passing old verdict. Acceptance and
+  integration select active latest refs only. Workers cannot make this decision;
+  stale refs, branches, cycles and terminal-task changes are refused.
 - Mail kinds are the whole vocabulary: `question`, `reply`,
   `interface_proposal`, `interface_response`, `discovery`, `blocker`,
   `artifact_ready`, `integration_feedback`, `escalation`. Keep one question per
@@ -411,13 +426,16 @@ publication paths move raw bytes and can preserve an arbitrary encoding.
 These are the implemented bounds; the linked documents list the rest.
 
 - Aggregate budgets (`codexSubagent.resources.`): `modelCapacity` 8 (2–128),
-  `runnableCapacity` 16 (2–256), `runnerCapacity` 4 (2–64), `storageBytes` 8 GiB
-  (64 MiB–1 TiB), `serviceReserve` 1. They span roots and hosts for one OS user;
-  per-store `numSessions` still limits each exact model.
+  `runnableCapacity` 16 (2–256), `runnerCapacity` 4 (2–64), `storageMB` 8192
+  (64–1048576 MB at 1,048,576 bytes each, i.e. 64 MiB–1 TiB; internal APIs,
+  evidence and accounting stay in bytes), `serviceReserve` 1. They span roots
+  and hosts for one OS user; per-store `numSessions` still limits each exact
+  model.
 - Per-root runner pool: `isolatedViews.runners.capacity` 2 (1–8) and
   `maxQueue` 32 (0–256), applied when the pool reopens.
 - Board: 64 teams, 512 tasks, 32 members, 8 candidates, 8 agreed contracts, 16
-  validations, 16 blockers and 100 retained history entries per record.
+  current-round validations plus 64 archived historical validations, 16 blockers
+  and 100 retained history entries per record.
 - Mailbox: 200 live events, 1024 request records and 64 team cursors inside
   1 MiB, 7-day retention and a 14-day request tombstone.
 - Views: 64 snapshots, 256 overlays, 1024 submissions, 1024 pins, 4096 receipts,
@@ -438,8 +456,10 @@ Measured results are recorded, dated, in
 [the verification record](parallel-workflow-verification.md). That record states
 which checks executed and passed, which artifacts and hashes back them, and where
 its scope ends; this guide keeps its own status statement only. Two
-limits it repeats deliberately: the workflow stays experimental and opt-in while
-a concurrent-pool failure is open and platform checks are missing, and no pass,
+limits it repeats deliberately: the workflow stays configurable, default-enabled
+and experimental while the missing platform checks remain open; see the December
+1 follow-up in the
+verification record for the Windows concurrency correction. No pass,
 benchmark or platform verification should be inferred from this document itself.
 
 ## Related documents

@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { atomicWrite, atomicWriteRenameRetryBudgetMs, digest } from './storage';
 import { WorkerError } from './types';
+import { materialStorageBytes } from './runner-material-storage';
 import type { RunnerLeaseOwner, RunnerLeaseRecord } from './runner-pool';
 
 import { waitingReasons } from './worker-startup';
@@ -103,25 +104,84 @@ const DRAIN_RETRY_MAX_MS = 2_000;
 /** Backoff step at which `BASE * 2 ** step` reaches the cap; the metadata saturates here. */
 const DRAIN_RETRY_SATURATED_ATTEMPTS = Math.ceil(Math.log2(DRAIN_RETRY_MAX_MS / DRAIN_RETRY_BASE_MS));
 export type WorkLane = 'work' | 'validation' | 'integration';
-export const resourceDefaults = { enabled: false, modelCapacity: 8, runnableCapacity: 16, runnerCapacity: 4, storageBytes: 8 * 1024 ** 3, serviceReserve: 1 as const };
+/**
+ * Built-in resource defaults. Governance is ON by default: an absent User
+ * setting means "use this default", while an explicit User `false` is retained
+ * and a repository value is ignored entirely.
+ */
+export const resourceDefaults = { enabled: true, modelCapacity: 8, runnableCapacity: 16, runnerCapacity: 4, storageBytes: 8 * 1024 ** 3, serviceReserve: 1 as const };
 export const resourceConfigSchema = z.strictObject({
   enabled: z.boolean(), modelCapacity: z.number().int().min(2).max(128),
   runnableCapacity: z.number().int().min(2).max(256), runnerCapacity: z.number().int().min(2).max(64),
   storageBytes: z.number().int().min(64 * 1024 ** 2).max(1024 ** 4), serviceReserve: z.literal(1)
 });
 export type ResourceConfig = z.infer<typeof resourceConfigSchema>;
+/**
+ * The user-facing storage setting is `resources.storageMB`: an integer number of
+ * mebibytes, one unit being exactly 1048576 bytes. It converts ONCE into the
+ * unchanged internal byte ceiling (`storageBytes`, 64 MiB-1 TiB), so accounting,
+ * reservations and ledger formats never see the unit.
+ */
+export const STORAGE_MB_BYTES = 1048576;
+export const storageMBBounds = { min: 64, max: 1048576, fallback: 8192 } as const;
+/**
+ * The MB value itself must satisfy the public integer-MB contract BEFORE the
+ * conversion: a finite integer inside `storageMBBounds`. Validating the
+ * multiplied bytes instead would accept an in-range fraction such as 64.5,
+ * because 64.5 x 1048576 is itself an integer.
+ */
+export const storageMBSchema = z.number().int().min(storageMBBounds.min).max(storageMBBounds.max);
+/** Keys read directly from the trusted User surface, plus the one unit conversion. */
+const numericResourceKeys = ['modelCapacity', 'runnableCapacity', 'runnerCapacity'] as const;
 /** Only trusted User configuration is considered, including resource limits. */
 export function readResourceConfig(inspect: (key: string) => unknown): ResourceConfig {
+  const entry = (key: string): { globalValue?: unknown } | undefined => {
+    const inspected = inspect(`resources.${key}`);
+    return inspected !== null && typeof inspected === 'object' ? inspected as { globalValue?: unknown } : undefined;
+  };
+  // Only globalValue is consulted. Fallbacks are the built-in defaults, so an
+  // absent User setting is enabled rather than implicitly off, an explicit User
+  // false stays false, and workspace/folder/language values are never read.
+  // A read exception still propagates to the caller, which fails closed.
   const values: Record<string, unknown> = { ...resourceDefaults };
-  for (const key of Object.keys(resourceDefaults)) {
-    const entry = inspect(`resources.${key}`) as { globalValue?: unknown } | undefined;
-    if (entry?.globalValue !== undefined) {
-      values[key] = entry.globalValue;
+  const enabled = entry('enabled')?.globalValue;
+  if (enabled !== undefined) {
+    values.enabled = enabled;
+  }
+  for (const key of numericResourceKeys) {
+    const value = entry(key)?.globalValue;
+    if (value !== undefined) {
+      values[key] = value;
+    }
+  }
+  // storageMB takes precedence; a previously explicit byte limit is preserved
+  // only while storageMB was never set. The MB value is validated as an integer
+  // in MB BEFORE the single conversion, so a fractional MB can never slip
+  // through as whole bytes. Nothing is ever written back to settings.
+  const storageMB = entry('storageMB')?.globalValue;
+  if (storageMB !== undefined) {
+    values.storageBytes = storageMBSchema.parse(storageMB) * STORAGE_MB_BYTES;
+  } else {
+    const legacyBytes = entry('storageBytes')?.globalValue;
+    if (legacyBytes !== undefined) {
+      values.storageBytes = legacyBytes;
     }
   }
   return resourceConfigSchema.parse(values);
 }
 
+/**
+ * Trusted boolean gate from the same `inspect` surface: ONLY the User-level
+ * `globalValue` counts, an absent value yields `fallback` (the documented
+ * default), an explicit User `false` stays false, and workspace/folder/language
+ * values are never consulted. Any read exception propagates, so the caller's
+ * own catch keeps failing closed.
+ */
+export function readUserBoolean(inspect: (key: string) => unknown, key: string, fallback: boolean): boolean {
+  const inspected = inspect(key);
+  const value = inspected !== null && typeof inspected === 'object' ? (inspected as { globalValue?: unknown }).globalValue : undefined;
+  return value === undefined ? fallback : value === true;
+}
 const lane = z.enum(['work', 'validation', 'integration']);
 const claimSchema = z.strictObject({
   key: z.string().max(512), host: z.string().uuid(), pid: z.number().int().positive(),
@@ -1994,15 +2054,36 @@ export class ResourceGovernor {
 /** Conservative accounting: never follow links, never skip unknown files. */
 export async function storageUsage(directory: string): Promise<number> {
   let entries = 0;
+  // A drained runner can remove its tree while another worker samples the
+  // store. Windows reports delete-pending directories as EPERM/EACCES/EBUSY,
+  // before they become ENOENT. Retry only these read operations, with a fresh
+  // lstat on every attempt so a replaced symlink is never traversed. A path
+  // that remains unreadable still throws; an access error is never empty data.
+  const observe = async (at: string) => {
+    const backoff = [10, 25, 50, 100];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const stat = await fs.lstat(at);
+        const names = stat.isDirectory() && !stat.isSymbolicLink() ? await fs.readdir(at) : undefined;
+        return { stat, names };
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          return undefined;
+        }
+        if (!['EPERM', 'EACCES', 'EBUSY'].includes(code ?? '') || attempt >= backoff.length) {
+          throw error;
+        }
+        await delay(backoff[attempt]);
+      }
+    }
+  };
   const walk = async (at: string): Promise<number> => {
-    const stat = await fs.lstat(at).catch(error => {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        return undefined;
-      } throw error;
-    });
-    if (!stat) {
+    const observed = await observe(at);
+    if (!observed) {
       return 0;
     }
+    const { stat, names } = observed;
     if (stat.isSymbolicLink()) {
       return stat.size;
     }
@@ -2013,16 +2094,18 @@ export async function storageUsage(directory: string): Promise<number> {
       return stat.size;
     }
     let bytes = 0;
-    for (const entry of await fs.readdir(at).catch(error => {
-      if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) {
-        return [];
-      } throw error;
-    })) {
+    for (const entry of names!) {
       bytes += await walk(path.join(at, entry));
     }
     return bytes;
   };
   const physical = await walk(directory);
+  // Registered external material roots are charged through the SAME conservative
+  // walker and entry budget above, so a lean in-store tree cannot hide the real
+  // materialized bytes. Validation, ownership and link rules live in the runner
+  // material registration itself; an absent root charges nothing and proves no
+  // lease drained, while a malformed, foreign or linked root fails closed.
+  const material = await materialStorageBytes(directory, walk);
   // Git payloads live outside the store. Charge logical retained bytes for
   // each manifest, conservatively, rather than making another checkout free.
   const indexFile = path.join(directory, 'isolated-views', 'index.json');
@@ -2032,7 +2115,7 @@ export async function storageUsage(directory: string): Promise<number> {
     } throw error;
   });
   if (!indexStat) {
-    return physical;
+    return physical + material;
   }
   if (!indexStat.isFile() || indexStat.isSymbolicLink() || indexStat.size > 32 * 1024 ** 2) {
     throw new WorkerError('storage_quarantine', 'Cannot measure invalid private view metadata.');
@@ -2055,5 +2138,5 @@ export async function storageUsage(directory: string): Promise<number> {
     }
     git += manifest.totalBytes;
   }
-  return physical + git;
+  return physical + material + git;
 }

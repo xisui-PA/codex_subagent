@@ -666,6 +666,7 @@ export class WorkerLifecycle implements ExecutionGovernance {
       }
       const assertPinScope = (): void => {
         signal.throwIfAborted(); board.getTeam({ kind: 'coordinator', ownerId: a.ownerId }, a.teamId);
+        this.isolation.assertTeamNotDeleting(a.ownerId, a.teamId);
       };
       return this.evidence.update(pin, assertPinScope, pin.action === 'pin' ? async () => {
         await this.isolation.assertEvidence(pin, this.engine, signal);

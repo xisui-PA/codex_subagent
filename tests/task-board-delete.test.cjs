@@ -5,7 +5,6 @@ const os = require('node:os');
 const path = require('node:path');
 const buildDir = path.join(__dirname, '..', String(process.env.CODEX_TEST_BUILD || '.test-build').trim());
 const { TaskBoard } = require(path.join(buildDir, 'task-board'));
-const { failure } = require(path.join(buildDir, 'types'));
 
 const coordinator = ownerId => ({ kind: 'coordinator', ownerId });
 const w = n => BigInt.asUintN(256, BigInt(n)).toString(16).padStart(32, '0');
@@ -253,10 +252,10 @@ test('receipt rollover survives a deleted team, keeps reference identity and ret
   assert.deepEqual((await reloaded.snapshot()).tasks, []);
   // The archived ref identity is still reserved by the immutable reference history.
   const nextTeam = await reloaded.createTeam(co, { requestId: reloaded.requestId('co-1', 'new-team'), name: 'Next team', description: '' });
-  const conflict = await reloaded.createTask(co, {
+  await reloaded.createTask(co, {
     requestId: reloaded.requestId('co-1', 'new-task'), teamId: nextTeam.id, title: 'Reuse', description: '',
     assigneeWorkerId: null
-  }).then(() => undefined, value => value);
+  });
   // The deleted task's immutable ref identity is still retained by the archived
   // receipt set: reference history moves with the receipt, never with the record.
   const durable = JSON.parse(await fs.readFile(fx.file, 'utf8'));

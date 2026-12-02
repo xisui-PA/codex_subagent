@@ -1,4 +1,258 @@
-# Parallel workflow verification record (2026-11-23)
+# Parallel workflow verification record
+
+Single maintained verification chronology for the parallel workflow, consolidated
+on 2026-12-02. The earlier dated report
+`docs/review-remediation-verification-20261201.md` is no longer a separate file:
+its full substantive content is preserved below under
+[Review remediation follow-up (2026-12-01)](#review-remediation-follow-up-2026-12-01).
+The latest results come first; the older dated records are preserved below with
+the scope boundaries they stated at the time.
+
+## Current status (2026-12-02)
+
+- The extension version is **0.4.0** (`package.json`).
+- The workflow is **experimental, default-enabled and configurable**. The six
+  User-scoped toggles `taskBoard.enabled`, `taskBoard.messaging.enabled`,
+  `isolatedViews.enabled`, `resources.enabled`, `isolatedViews.runners.enabled`
+  and `isolatedViews.integration.enabled` default to `true`; only an explicit
+  User Settings change turns one off, and a repository setting cannot. The
+  resource budget `resources.storageMB` defaults to `8192`
+  (advertised range 64–1048576 MB).
+- Enabled defaults never mean automatic work: no dispatch, acceptance or apply
+  happens on its own, and command approval is never inherited. Keep the defaults
+  unless an explicit User preference or the task requires disabling one; see
+  [the operating guide](parallel-workflow.md).
+- Live **POSIX execution has still not been observed**. CI is configured to run
+  the two concurrent benchmarks on Ubuntu with Node 22 and to upload their JSON
+  evidence, but that configuration was only parsed locally; no remote CI run has
+  been triggered or observed, and CI success is not claimed. The 15 skipped
+  platform/privilege tests in the latest run are POSIX or privilege cases.
+- Corrected on Windows: the concurrent-pool, storage-census, directory
+  publication, candidate-supersession, cleanup-authority and editor-prerequisite
+  defects, plus the three findings fixed on 2026-12-02. This is historical
+  correction and Windows validation evidence, not full verification of the
+  current revision on every platform.
+- Known limits stay open: Windows-only validation, no live POSIX host/process
+  pass, and - for the latest 2026-12-02 checks - no packaged VSIX, install,
+  publish or new-host run (the 2026-12-01 record does include real
+  installed-VS-Code host passes). Benchmark and host fixtures script the model and
+  approval policy, so their results say nothing about provider answer quality or
+  approval-dialog behaviour; that limit belongs to those fixtures, not to every
+  worker use.
+
+## Order of records
+
+| Date | Section | Subject |
+| --- | --- | --- |
+| 2026-12-02 | [Latest review fixes](#latest-review-fixes-2026-12-02) | Three review findings fixed, combined validation on overlay revision 0 |
+| 2026-12-01 | [Review remediation follow-up](#review-remediation-follow-up-2026-12-01) | Windows remediation of the November concurrent-pool failure and real-repository measurements |
+| 2026-11-24 | [Review corrections](#review-corrections-2026-11-24-local-2026-11-25-utc) | Instruction and derived-metric corrections after the 11-23 runs |
+| 2026-11-23 | [Dated record (2026-11-23)](#dated-record-2026-11-23) | Original executed runs, open failure and scope boundaries |
+
+## Latest review fixes (2026-12-02)
+
+Short follow-up for the latest actual review fixes and their validation. It adds
+no new performance measurement and no new platform result; the complete command
+strings are not duplicated here.
+
+### What was fixed
+
+Three review findings were fixed, on two source submissions that were combined
+and validated together:
+
+1. Exclude the local `.artifacts` directory from the VSIX through an explicit
+   `.vscodeignore` policy, proven by a real VSCE collector regression test with a
+   negative control.
+2. Preserve task validation audit history across rework separately from fresh
+   active acceptance verdicts (64 archived / 16 active), with immutable retained
+   result references and atomic refusal on overflow.
+3. Describe the resource Settings as **enabled by default** (wording fix only;
+   defaults and policy fields preserved).
+
+Source submissions: history
+`8df53922aa4b897de5ae40d89031d0e37bb2c946370791ae28f300c59ccee73c` version 38
+(8 files, 114 focused tests) and packaging
+`f3d3d26e5fb40178562bead5a94501ac3607b2067885bd9743aa8e2eb4a72eb7` version 9
+(focused revision 8 passed 9/9). They were composed into seed `57d6552c`,
+integrated and applied by attempt
+`4a01188e434f4843a9da3815b2476ed1a1498831790947eda030c5af81b140c1` at
+2026-12-02T09:18:40.901Z, with 11 applied files and no conflicts. The sealed
+candidate used for validation was
+`91cc333a979ef7c5a2fcb8ff9e233a60cf24a308ac3ed2f730ad44932e97e7a7`
+version 1, "composed seed 57d6552c validation, overlay revision 0".
+
+### Validation
+
+Validation of the exported source revisions ran as **8 exact combined commands**.
+Every command performed a fresh offline `npm ci --ignore-scripts`, the production
+build, the test build and one TAP group; **only command 1** additionally ran
+`typecheck` and `lint`. Commands 6–8 are **three name-pattern partitions** of
+`tests/resource-governance.test.cjs`. The exact command strings and partitions are
+recorded in `.artifacts/fix-review-040-20261202/verification.json` under
+`validation.commands`; they are referenced, not copied.
+
+| Item | Observed |
+| --- | --- |
+| Tests | 1355 total, 1340 passed, 15 skipped, 0 failed, 0 cancelled |
+| Static checks | typecheck, lint, production webpack build, test TypeScript build all passed |
+| Runner results | every result succeeded, drained and unchanged; 8 result refs recorded |
+| Input revision | exact input revision 0 on the composed seed |
+| Post-apply | production build, test build and `git diff --check` passed |
+| Hash check | 153 baseline hashed files, 11 applied hashed files, 0 mismatches |
+| Defaults | preserved (`0.4.0`, six User toggles default `true`, `storageMB` 8192) |
+| Live VSIX collector | 20 files, 0 artifact entries, required runtime files present |
+
+Per-command TAP counts: 2/2, 327/321 (6 skipped), 187/186 (1 skipped), 372/364
+(8 skipped), 277/277, 47/47, 45/45, 98/98. Board tasks
+`bf1d9d032e92411d9479e220f4016d17`, `6a5513e2351442d298ca7bab01143f54` and
+`be7b62d8318f49689302c3ff97482331` were accepted (each revision 6) after the
+frozen commands drained.
+
+The packaging "collector file count" is the real VSCE collector's file list,
+recorded in `.artifacts/fix-review-040-20261202/live-vsix-file-list.json` at
+2026-12-02T09:19:20.946Z. It lists 20 files, **zero** `.artifacts` entries, the
+expected runtime files (`dist/extension.js`, `dist/relay.js`) and the six default
+`enabledDefaultFlags` with `storageMB` 8192. That list is a collector listing,
+not a packaged installer: no VSIX was packaged or installed.
+
+### Provenance and limits
+
+- Primary provenance: `.artifacts/fix-review-040-20261202/verification.json`
+  (SHA-256 `79bfb8a812260373e71ff343f1b781e20e8892ecc9b21cecf34059cccc21778f`),
+  with its `live-vsix-file-list.json`, `results/` result JSON files,
+  `source-hashes-before.json` and `expected-source-hashes.json`.
+- These are retained local session evidence, not guaranteed checkout assets.
+- Corrections recorded by that manifest: earlier filtered history runs and a
+  scratch-log-import result stay in worker history but are not the selected
+  validation evidence; the unfiltered final history checks and complete combined
+  checks supersede them. An initial integration candidate request with an
+  unsupported label was rejected by the schema before any effect and was
+  corrected. Neither failed attempt is relabelled as passing.
+- Limits (from the same manifest): Windows validation only; the 15 skipped tests
+  are platform or privilege cases, and documented POSIX host/process checks
+  remain unverified; the workflow remains experimental. The real VSIX collector
+  was checked, but **no packaged VSIX, install, publish or new host run** was
+  performed, and no POSIX pass is claimed.
+
+## Review remediation follow-up (2026-12-01)
+
+Consolidated from `docs/review-remediation-verification-20261201.md` (removed on
+2026-12-02 after this content was preserved). Dated 2026-12-01 and kept as
+history: it is the Windows correction evidence for the November concurrent-pool
+failure recorded below, not a full verification of the current 2026-12-02
+revision, and its scope statements keep the wording in force on that date.
+
+Windows validation for the parallel-worker review fixes. In that run the workflow
+was **experimental and opt-in**: live POSIX checks have not been run in this
+session. User flags and production capacity defaults were not changed by that
+run.
+
+The implementation corrects the production storage census race, new-directory
+publication, candidate supersession, cleanup authority and editor prerequisites.
+The panel now reviews immutable private checkpoints, and New Worker offers a
+guided governed startup. Directory removal/rename and file/directory type changes
+remain unsupported; publication never recursively deletes a directory.
+
+### Executed checks (2026-12-01)
+
+| Check | Result |
+| --- | --- |
+| Comprehensive build and tests, `npm test` | Exit 0; 1,309 tests, 1,294 passed, 15 skipped, zero failures |
+| Final private-review, panel, startup and census checks | Exit 0; 16 passed. Includes the final BOM-preserving text-preview change after the comprehensive run |
+| Real installed VS Code extension host | Workspace, empty and locked profiles passed. The workspace profile passed again after the final integration-source safety correction |
+| Final production build | Exit 0; webpack compiled successfully |
+| Final lint, typecheck, diff check and workflow YAML parse | Exit 0 for each |
+| Windows lowercase TEMP/TMP fixture regression | Exit 0; original fixtures canonicalize temporary roots before indexing broker stores |
+| Synthetic end-to-end benchmark, capacity 3 | Exit 0; snapshot, workers, real local dependency installs, integration, validation and publication completed |
+
+The actual host launcher needed the installed Code.exe path and an execution
+outside the Windows sandbox. The sandboxed attempt failed at Electron startup
+because of AppContainer access, before extension tests ran. No ACL or VS Code
+setting was changed. See the retained failed-start logs beside the passing logs.
+
+### Real repository measurements (2026-12-01)
+
+The fuller validation profile copied 167 current repository
+files (6788909 bytes) and its real lockfile into a temporary
+project. Three governed workers shared one immutable snapshot. Every command ran
+offline npm ci, TypeScript compilation and its own subsystem suites. Each fresh
+installation contained 149502579 bytes;
+all nine command stages exited 0. Every result was drained, imported no changes
+and validated overlay revision 0. All three task records were explicitly accepted.
+
+Pool capacity was 3 with a configured work ceiling of 2. Driver timestamps prove
+**two commands actually executing concurrently**. The round took
+215.51 seconds including workflow and review
+overhead. No sequential baseline was requested for this fuller profile, so it
+has no speedup claim. The report retains each exact runner result, command,
+input-file hash, lockfile hash, snapshot identity and script hash. Its measured
+input digest is `d619c7b1d55462d01c258c6f570e51fd8bccdde2a0c6e0506cceb4a9e234272a`. The final BOM preview adjustment
+was checked separately and is not retroactively included in that measured input.
+
+The earlier quick-check probe is retained as a negative performance result:
+parallel 197.36 seconds, sequential
+176.93 seconds, ratio
+0.896. Only one command was executing at a time in that
+probe, despite a configured ceiling of 2. Its experiment status is failed for
+that concurrency criterion; all six fresh installs, compiles and test groups
+passed. Short jobs can lose to control-plane, materialization and accounting
+overhead. The fuller profile adds real subsystem validation, with no synthetic
+sleep or busy work to manufacture overlap.
+
+The first repository harness attempted evidence adoption while a sibling still
+held a storage fence and was refused by nonblocking admission. The harness now
+collects all peer command/checkpoint outcomes before sequential review. Another
+retained diagnostic used a regression fixture before its release-state correction.
+Neither failed attempt is relabeled as passing. Budget defaults were not raised.
+
+### Remaining platform work (2026-12-01)
+
+There is no live Linux runtime on this machine. CI is configured to run both
+concurrent benchmarks on Ubuntu with Node 22 and to upload their JSON evidence
+alongside the existing full tests. That configuration was parsed locally; no
+remote CI run was triggered or observed, so no CI success is claimed. POSIX
+execution remains pending, and the workflow stays experimental.
+The real-repository benchmark scripts the model and approval, so it measures
+workflow machinery and real builds/tests rather than model inference throughput.
+
+HISTORICAL note: "opt-in" above, the unchanged flag defaults and the
+configuration-only CI statement describe 2026-12-01. CI execution was never
+observed remotely, and current defaults differ (see
+[Current status](#current-status-2026-12-02)).
+
+### Evidence and provenance (2026-12-01)
+
+All artifacts below are under the named local review directory. Complete observed
+check metadata is in `.artifacts/address-review-20261201/verification.json`. Worker histories and
+SHA-verified checkpoint exports were preserved before the historical
+user-approved direct fallback; the unfinished concurrency draft was not applied.
+Original failed benchmark reports and their retained temporary namespaces remain
+diagnostic data. Successful benchmark namespaces were removed after their results
+were copied.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `.artifacts/address-review-20261201/full-suite-complete.log` | `59d8fd684b9daaf4a2769f06bc78987ebc4f08da85549abe1d8505cbec6ef55b` |
+| `.artifacts/address-review-20261201/final-ui-focused.log` | `a5957c1bc9e2c2ea65242755f34757a50c5b5debe86be55faa24b92a9e061004` |
+| `.artifacts/address-review-20261201/host-tests-unsandboxed.log` | `b59ae48075f40f116fdf53a12ca3b7820e17ff363b3c2108d8e160b48893bd50` |
+| `.artifacts/address-review-20261201/host-workspace-final.log` | `1001242e889f21ba05ebfd51fbc896483a1bcff6a508ad2705a1c4aa193581ba` |
+| `.artifacts/address-review-20261201/capacity3-fixed.json` | `fb9bcbc56ed2c41915ae015ddf7f305a3e41e5de8abb7468623f442f3dc3ffff` |
+| `.artifacts/address-review-20261201/repository-benchmark-verified.json` | `2d71d7a51ef85a2b538b235b47cc45c187f16631978346f42beb2f1f277eafc8` |
+| `.artifacts/address-review-20261201/repository-benchmark-final.json` | `64e0ee31f6ed55b08da62f9c204f09401441555916c8bffe9f003195b33390c9` |
+| `.artifacts/address-review-20261201/final-static-checks.json` | `675ad13ab792ecd4f100d653606692f1901d3fd4088dc4d6b03524789e1a537b` |
+| `.artifacts/address-review-20261201/windows-temp-case.log` | `b01ded4a0b5fed764bc26bf71cc6acae379607ea61d7c62e15fc0da4ca794c1c` |
+
+These are retained local session evidence, not guaranteed checkout assets. An
+earlier, separate follow-up record also lives in
+`.artifacts/fix-followup-20261201/` (`verification-results.json`,
+`closeout.json`); it is not expanded here.
+
+## Dated record (2026-11-23)
+
+HISTORICAL. The text below is the original 2026-11-23 record, preserved
+verbatim in substance. Its status line, "all flags `false` by default",
+"experimental and opt-in" and release disposition describe that date and are
+**not current facts**; see [Current status](#current-status-2026-12-02).
 
 Dated record for the opt-in parallel workflow. Report date is 2026-11-23 in
 America/Los_Angeles; raw runs were captured on 2026-11-24 UTC, so raw log
@@ -31,6 +285,9 @@ is a script hash, not a Git object and not a commit. Metrics and raw hashes live
 in the benchmark README, which this record links instead of duplicating.
 
 ## Review corrections (2026-11-24 local; 2026-11-25 UTC)
+
+HISTORICAL correction evidence added after the 2026-11-23 runs. It records what
+changed at that time and does not re-verify the current 2026-12-02 revision.
 
 Three accepted review findings were corrected after these runs. They change one
 derived metric's calculation and instruction text only; no runtime behavior, cap
@@ -183,6 +440,10 @@ throwing call is asserted. Both admitted leases were released with no quarantine
 and no orphans, so the release path held; the cause stays a release concern until
 proven.
 
+HISTORICAL follow-up: the 2026-12-01 section above records the Windows correction
+evidence for this failure. The November failure and its unproven cause are kept as
+executed history and are not relabelled as passing.
+
 ## Owner report and process observation
 
 The final owner report `.artifacts/step7/flow-executable-owner-r5.json` is
@@ -214,6 +475,11 @@ when the primary stopped.
 
 ## Scope boundaries
 
+HISTORICAL - the scope boundaries recorded on 2026-11-23. They are not current
+status statements; see [Current status](#current-status-2026-12-02) for the
+current picture. The concurrent-pool item was later corrected on Windows (see the
+2026-12-01 section); POSIX remains pending.
+
 Executed results above stand as recorded, with no pending report, process proof or
 targeted-lint item. What remains are known release concerns, not missing evidence:
 
@@ -239,3 +505,8 @@ referenced by name and hash only.
 No claim of live POSIX execution, provider answer quality, approval-dialog
 behaviour, a raised capacity default, a raised disk quota, or a verified release
 of the parallel workflow. The workflow stays experimental and opt-in.
+
+(HISTORICAL closing scope of the 2026-11-23 record. On 2026-12-02 the flags
+default to `true` and the concurrent-pool failure has Windows correction
+evidence; POSIX remains unverified. See
+[Current status](#current-status-2026-12-02).)

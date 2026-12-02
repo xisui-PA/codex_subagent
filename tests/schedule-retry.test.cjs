@@ -34,7 +34,8 @@ async function fixture(t) {
   const provider = { models: async () => [model], countTokens: async () => 10,
     async *stream(selected, messages, tools) { state.requests.push({ selected, messages, tools }); yield { type: 'text', text: 'done' }; }
   };
-  const options = { storage: path.join(dir, 'storage'), registry: path.join(dir, 'bridges'), roots: [root], identity: 'test', provider,
+  const options = { runnerMaterialBase: () => dir,
+    storage: path.join(dir, 'storage'), registry: path.join(dir, 'bridges'), roots: [root], identity: 'test', provider,
     settings: () => ({ ...defaults, autoCompact: false, retries: 0, models: { [model.id]: { numSessions: 4 } } }),
     taskBoardEnabled: () => true, isolatedViewsEnabled: () => true, resources: () => state.config,
     resourceDirectory: path.join(dir, 'resources'), runners: () => ({ enabled: true, capacity: 1, maxQueue: 8 }),

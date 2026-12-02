@@ -1049,6 +1049,81 @@ export class IsolatedViews implements IsolatedViewPort {
     return revisionState(tree, record.revision, read, guard);
   }
 
+  /** Only the overlay revision is observed; file rows come from an immutable seal. */
+  async workerReview(binding: IsolatedViewBinding, identity: IsolatedViewIdentity) {
+    return this.mutex.run(async () => {
+      const data = this.assertReady();
+      const overlay = this.boundOverlay(data, binding, identity);
+      const sealed = Object.values(data.submissions).filter(ref => !ref.released && ref.overlayId === binding.overlayId
+        && ref.ownerId === identity.ownerId && ref.workerId === identity.workerId && ref.workerCreatedAt === identity.workerCreatedAt)
+        .sort((left, right) => right.revision - left.revision || right.createdAt.localeCompare(left.createdAt))[0];
+      if (!sealed) {
+        return { revision: overlay.revision, files: [], changedCount: null, unsealed: true };
+      }
+      const snapshot = data.snapshots[binding.snapshotId];
+      if (!snapshot) {
+        conflict('The worker’s base snapshot is unavailable.');
+      }
+      const base = (await this.readManifest(snapshot.manifestHash)).manifest;
+      const view = await this.loadState(data, sealed, () => this.checkAlive());
+      const paths = [...new Set([...Object.keys(base.entries), ...Object.keys(view.tree.entries)])].sort();
+      const files: { path: string; kind: string; canDiff: boolean }[] = [];
+      let changedCount = 0; let budget = 50_000;
+      for (const file of paths) {
+        const before = Object.hasOwn(base.entries, file) ? base.entries[file] : undefined;
+        const after = Object.hasOwn(view.tree.entries, file) ? view.tree.entries[file] : undefined;
+        if (JSON.stringify(before) === JSON.stringify(after)) {
+          continue;
+        }
+        changedCount++;
+        if (files.length >= 100 || Buffer.byteLength(file, 'utf8') > budget) {
+          continue;
+        }
+        budget -= Buffer.byteLength(file, 'utf8');
+        files.push({ path: file, kind: before === undefined ? 'added' : after === undefined ? 'deleted' : 'modified',
+          canDiff: (before === undefined || before.type === 'file') && (after === undefined || after.type === 'file')
+            && (before?.type === 'file' ? before.size : 0) + (after?.type === 'file' ? after.size : 0) <= 64_000 });
+      }
+      return { revision: overlay.revision, sealedRevision: sealed.revision, unsealed: overlay.revision !== sealed.revision,
+        submission: { id: sealed.id, version: sealed.version, uri: sealed.uri }, files, changedCount, truncated: files.length < changedCount };
+    });
+  }
+
+  async workerDiff(binding: IsolatedViewBinding, identity: IsolatedViewIdentity, submissionId: string, file: string): Promise<unknown> {
+    return this.mutex.run(async () => {
+      const data = this.assertReady();
+      this.validateIdentity(binding, identity);
+      const sealed = data.submissions[submissionId];
+      if (!sealed || sealed.released || sealed.overlayId !== binding.overlayId || sealed.ownerId !== identity.ownerId
+        || sealed.workerId !== identity.workerId || sealed.workerCreatedAt !== identity.workerCreatedAt) {
+        conflict('The immutable checkpoint does not belong to this worker instance.');
+      }
+      const snapshot = data.snapshots[binding.snapshotId];
+      if (!snapshot) {
+        conflict('The worker’s base snapshot is unavailable.');
+      }
+      const base = (await this.readManifest(snapshot.manifestHash)).manifest;
+      const view = await this.loadState(data, sealed, () => this.checkAlive());
+      const before = Object.hasOwn(base.entries, file) ? base.entries[file] : undefined;
+      const after = Object.hasOwn(view.tree.entries, file) ? view.tree.entries[file] : undefined;
+      if ((!before && !after) || (before && before.type !== 'file') || (after && after.type !== 'file')) {
+        conflict('Only captured regular files can be diffed.');
+      }
+      if ((before?.type === 'file' ? before.size : 0) + (after?.type === 'file' ? after.size : 0) > 64_000) {
+        conflict('This diff exceeds the panel preview bound. Read the exact sealed submission with subagent_submission_read.');
+      }
+      const read = async (bytes: Buffer): Promise<string> => {
+        if (bytes.includes(0)) {
+          conflict('Binary content has no text diff. Read the exact sealed submission instead.');
+        }
+        return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+      };
+      const oldText = before?.type === 'file' ? await read(await readProjectContent(snapshot.backing, this.content, before.hash, () => this.checkAlive())) : '';
+      const newText = after?.type === 'file' ? await read((await view.read(file)).bytes) : '';
+      return { path: file, before: oldText, after: newText, submission: { id: sealed.id, version: sealed.version, uri: sealed.uri } };
+    });
+  }
+
   async pin(input: RetentionScope & { name: string; resource: ViewPin['resource'] }, authorize?: () => void): Promise<ViewPin> {
     return this.mutex.run(async () => {
       const guard = (): void => this.authorize(authorize);
@@ -2236,6 +2311,31 @@ export class IsolatedViews implements IsolatedViewPort {
    * records: this attempt's exact internal pin, its derived seed and the
    * original base the seed was composed over.
    */
+  /** Read an immutable composed seed before paying for combined validation. */
+  async withIntegrationPreview<T>(scope: IntegrationScope, snapshotId: string,
+    action: (base: SnapshotManifest, candidate: IsolatedViewState) => T | Promise<T>, authorize?: () => void
+  ): Promise<T> {
+    return this.mutex.run(async () => {
+      const guard = (): void => this.authorize(authorize);
+      guard();
+      const exact = this.integrationScope(scope);
+      const data = this.assertReady();
+      const seed = data.snapshots[snapshotId];
+      if (!seed || seed.ownerId !== exact.ownerId || seed.teamId !== exact.teamId
+        || seed.provenance?.kind !== 'integration-seed' || seed.provenance.attemptId !== exact.attemptId) {
+        conflict('Publication preview requires this attempt’s exact composed seed.');
+      }
+      const baseline = this.integrationLineage(data, exact, seed.id).oldest;
+      await this.ensureRetention(baseline.id, baseline.backing, guard);
+      await this.ensureRetention(seed.id, seed.backing, guard);
+      const base = (await this.readManifest(baseline.manifestHash)).manifest;
+      const manifest = (await this.readManifest(seed.manifestHash)).manifest;
+      const read = createProjectContentReader(seed.backing, this.content, guard);
+      const result = await action(base, revisionState(new LayeredTree(this.index.root, manifest.entries), 0, read, guard));
+      guard(); return result;
+    });
+  }
+
   async withIntegrationCandidate<T>(
     scope: IntegrationScope, baseSnapshotId: string, ref: IntegrationArtifactRef,
     action: (base: SnapshotManifest, candidate: IsolatedViewState, submission: SealedSubmission) => T | Promise<T>,

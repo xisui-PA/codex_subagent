@@ -80,6 +80,7 @@ async function fixture(t, runners) {
   state.pool = { [model.id]: state.policy };
   let actions = [];
   const options = {
+    runnerMaterialBase: () => base,
     storage: path.join(base, 'storage'), registry: path.join(base, 'registry'), roots: [root], identity: `folder:${root}`,
     provider: {
       models: async () => state.available, countTokens: async () => 10,
@@ -164,18 +165,32 @@ const runnerCommand = command => ({ type: 'call', id: 'runner', name: 'run_comma
 
 test('runner settings are User-level only and bounded by package.json', { timeout: TEST_TIMEOUT }, async () => {
   const inspect = values => key => values[key];
-  // A workspace/folder value is never consulted: only globalValue counts.
+  // A workspace/folder value is never consulted: only globalValue counts, and an
+  // absent User setting uses the documented default - runners enabled.
   const workspaceOnly = readRunnerHostConfig(inspect({
     'isolatedViews.runners.enabled': { globalValue: undefined, workspaceValue: true, workspaceFolderValue: true },
     'isolatedViews.runners.capacity': { globalValue: undefined, workspaceValue: 8 },
     'isolatedViews.runners.maxQueue': { globalValue: undefined, workspaceValue: 256 }
   }));
-  assert.deepEqual(workspaceOnly, { enabled: false, capacity: 2, maxQueue: 32 });
+  assert.deepEqual(workspaceOnly, { enabled: true, capacity: 2, maxQueue: 32 });
+  const repoFalse = readRunnerHostConfig(inspect({
+    'isolatedViews.runners.enabled': { globalValue: undefined, workspaceValue: false, workspaceFolderValue: false, defaultValue: false }
+  }));
+  assert.equal(repoFalse.enabled, true, 'a repository false cannot disable a User-default-enabled feature');
   assert.deepEqual(readRunnerHostConfig(inspect({
     'isolatedViews.runners.enabled': { globalValue: true },
     'isolatedViews.runners.capacity': { globalValue: 8 },
     'isolatedViews.runners.maxQueue': { globalValue: 0 }
   })), { enabled: true, capacity: 8, maxQueue: 0 });
+  // An explicit User false is retained, even beside a repository true.
+  assert.equal(readRunnerHostConfig(inspect({
+    'isolatedViews.runners.enabled': { globalValue: false, workspaceValue: true, workspaceFolderValue: true }
+  })).enabled, false);
+  // A non-boolean User value falls back to the default (enabled) rather than
+  // silently disabling execution.
+  for (const value of ['false', 0, null]) {
+    assert.equal(readRunnerHostConfig(inspect({ 'isolatedViews.runners.enabled': { globalValue: value } })).enabled, true, `enabled ${value}`);
+  }
   // Out-of-range, fractional and non-numeric values fall back to the default.
   for (const capacity of [0, 9, 2.5, '4', null]) {
     assert.equal(readRunnerHostConfig(inspect({ 'isolatedViews.runners.capacity': { globalValue: capacity } })).capacity, 2, `capacity ${capacity}`);
@@ -183,13 +198,15 @@ test('runner settings are User-level only and bounded by package.json', { timeou
   for (const maxQueue of [-1, 257, 1.5, 'many', null]) {
     assert.equal(readRunnerHostConfig(inspect({ 'isolatedViews.runners.maxQueue': { globalValue: maxQueue } })).maxQueue, 32, `maxQueue ${maxQueue}`);
   }
-  // An absent configuration entry (inspect returns undefined) stays off.
-  assert.deepEqual(readRunnerHostConfig(() => undefined), { enabled: false, capacity: 2, maxQueue: 32 });
+  // An absent configuration entry (inspect returns undefined) uses the default.
+  assert.deepEqual(readRunnerHostConfig(() => undefined), { enabled: true, capacity: 2, maxQueue: 32 });
+  // A read exception is never swallowed here: the extension caller fails closed.
+  assert.throws(() => readRunnerHostConfig(() => { throw new Error('unreadable settings'); }), /unreadable settings/);
   const properties = pkg.contributes.configuration.properties;
   const enabled = properties['codexSubagent.isolatedViews.runners.enabled'];
   const capacity = properties['codexSubagent.isolatedViews.runners.capacity'];
   const maxQueue = properties['codexSubagent.isolatedViews.runners.maxQueue'];
-  assert.deepEqual({ type: enabled.type, default: enabled.default, scope: enabled.scope }, { type: 'boolean', default: false, scope: 'machine' });
+  assert.deepEqual({ type: enabled.type, default: enabled.default, scope: enabled.scope }, { type: 'boolean', default: true, scope: 'machine' });
   assert.deepEqual({ type: capacity.type, default: capacity.default, minimum: capacity.minimum, maximum: capacity.maximum, scope: capacity.scope },
     { type: 'integer', default: 2, minimum: 1, maximum: 8, scope: 'machine' });
   assert.deepEqual({ type: maxQueue.type, default: maxQueue.default, minimum: maxQueue.minimum, maximum: maxQueue.maximum, scope: maxQueue.scope },
@@ -421,10 +438,12 @@ test('cancelling a running command imports its partial private change and never 
   // effect, so the cancellation provably happens mid-command.
   await until(async () => {
     const leases = await f.call('subagent_runner_status', { ...f.scope, kind: 'leases' });
-    if (!leases.items.some(item => item.phase === 'executing')) {
+    const lease = leases.items.find(item => item.state === 'leased' && item.phase === 'executing');
+    if (!lease) {
       return false;
     }
-    return materialized(f.runnerDirectory, 'a.txt', 'partial');
+    const approval = f.state.approvals.find(entry => entry.context?.executionRoot && path.basename(entry.context.executionRoot) === lease.id);
+    return approval ? materialized(approval.cwd, 'a.txt', 'partial') : false;
   });
   await f.call('subagent_cancel', { ownerId, id: f.worker.id });
   await until(async () => ['cancelled', 'completed', 'failed'].includes((await f.session(f.worker.id)).state));

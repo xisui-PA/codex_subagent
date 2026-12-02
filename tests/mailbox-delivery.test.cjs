@@ -59,6 +59,7 @@ async function fixture(t, options = {}) {
     }
   };
   const brokerOptions = {
+    runnerMaterialBase: () => dir,
     storage: path.join(dir, 'storage'), registry: path.join(dir, 'bridges'), roots: [root], identity: 'test', provider,
     settings: () => options.settings ? options.settings(state)
       : ({ ...defaults, autoCompact: false, retries: options.retries ?? 0, models: { [model.id]: { numSessions: options.capacity ?? 4 } } }),

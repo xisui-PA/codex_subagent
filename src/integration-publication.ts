@@ -189,6 +189,30 @@
 // attempt ledger accepts the call and a later apply re-enters the journal to
 // reconcile the entry instead of seeing a terminal `applied` result.
 //
+// Directory creation is an ADDITIVE part of the same journal. An approved
+// ABSENT -> directory transition is published BEFORE the file changes it
+// contains, one component per durable row, and never through
+// mkdir({ recursive: true }): the parent chain is already pinned, so exactly one
+// component can ever be created. Every created directory is pinned by its actual
+// dev/ino identity immediately after its own exclusive mkdir and BEFORE any
+// contained file effect, so a replaced, swapped or symlinked directory is refused
+// instead of published into, and an existing entry on that path is NEVER adopted,
+// replaced or recursively removed - it is a retryable conflict naming the path.
+// A directory that cannot be observed as this attempt's own plain directory after
+// its mkdir stays durably `interrupted`: retained, never re-created, never
+// removed. A durable directory `intent` is resolved by proof only, exactly like a
+// file intent, so a crash between mkdir and its identity record can never re-issue
+// that mkdir; only a row that is still `pending` starts one. Directory rows are
+// serialized in one OPTIONAL `directories` field: a journal without it is a
+// file-only journal (every older journal), and a plan with no directory rows
+// writes no such field, so file-only plans stay byte-identical and old recovery
+// is untouched. Directory REMOVALS, renames and file/directory type changes are
+// deliberately NOT represented: they remain explicit `unsupported change`
+// conflicts, and the follow-up contract is ordered, empty-only directory removal
+// after every contained file deletion was proven applied, plus a separately
+// approved rename operation - never a recursive removal and never a pretended
+// success.
+//
 // Limitations, deliberately not claimed: publication is NOT multi-file atomic
 // (each file has its own durable intent/completion record, so a crash can
 // leave earlier files applied and later ones pending), there is no OS-level
@@ -234,6 +258,17 @@ export interface PublicationChange {
   path: string;
   before: PublicationEntry;
   after: PublicationEntry;
+}
+
+/**
+ * One approved DIRECTORY CREATION: the canonical root-relative path is absent in
+ * the captured base and is a plain directory in the approved candidate. Only that
+ * absence -> directory transition is represented, and it is published before the
+ * file changes beneath it. A directory removal, a rename or a file/directory type
+ * change is not a `PublicationDirectory`; those stay explicit conflicts.
+ */
+export interface PublicationDirectory {
+  path: string;
 }
 
 /**
@@ -297,6 +332,12 @@ export interface IntegrationPublicationInput extends IntegrationPublicationOptio
   /** Immutable identity of the approved candidate this journal belongs to. */
   identity: string;
   changes: readonly PublicationChange[];
+  /**
+   * Approved directory creations, published BEFORE the file changes they
+   * contain. Additive and optional: omitted or empty is exactly the file-only
+   * behavior every existing caller has.
+   */
+  directories?: readonly PublicationDirectory[];
   /** Approved candidate bytes for one canonical root-relative path. */
   read(path: string): Promise<Buffer>;
   /** All currently open editor documents; non-absolute paths are ignored. */
@@ -315,12 +356,26 @@ const HASH_PATTERN = /^[a-f0-9]{64}$/;
 /** Canonical non-negative decimal integer, exactly as an identity is written. */
 const DECIMAL_PATTERN = /^(?:0|[1-9][0-9]{0,19})$/;
 const JOURNAL_SCHEMA = 2;
-const JOURNAL_KEYS: ReadonlySet<string> = new Set(['schema', 'identity', 'root', 'plan', 'revision', 'trust', 'entries']);
+const JOURNAL_KEYS: ReadonlySet<string> = new Set(['schema', 'identity', 'root', 'plan', 'revision', 'trust', 'entries', 'directories']);
 const JOURNAL_ENTRY_KEYS: ReadonlySet<string> = new Set(['path', 'state', 'before', 'after', 'stage']);
 const JOURNAL_STAGE_KEYS: ReadonlySet<string> = new Set(['name', 'identity']);
 const JOURNAL_TRUST_KEYS: ReadonlySet<string> = new Set(['root', 'parents']);
 const IDENTITY_KEYS: ReadonlySet<string> = new Set(['dev', 'ino']);
 const JOURNAL_STATES: readonly JournalState[] = ['pending', 'intent', 'applied', 'interrupted'];
+/** Durable states of one approved directory creation; the same four meanings. */
+const DIRECTORY_STATES: readonly DirectoryState[] = ['pending', 'intent', 'applied', 'interrupted'];
+/**
+ * One created directory component. `identity` is absent until this module's own
+ * exclusive mkdir was observed, so a record without it proves nothing by itself
+ * and is never adopted.
+ */
+const JOURNAL_DIRECTORY_KEYS: ReadonlySet<string> = new Set(['path', 'state', 'identity']);
+/**
+ * Permission bits requested for a created directory, before the process umask.
+ * Snapshot metadata records no directory mode, so a conventional project
+ * directory mode is the only value that is not invented per-candidate.
+ */
+const DIRECTORY_MODE = 0o755;
 const PROTECTED_COMPONENTS: ReadonlySet<string> = new Set(['.git', '.codex', '.vscode']);
 /** Characters that are never portable in a path segment (quotes, globs, redirects). */
 const NON_PORTABLE_CODES: ReadonlySet<number> = new Set([34, 42, 60, 62, 63, 124]);
@@ -392,6 +447,15 @@ const journalRollbackReason = (revision: number, floor: number): string =>
 const NO_RECOVERY_JOURNAL_REASON = 'recovery unavailable: no publication journal exists. Proof-only recovery cannot create one. Retry with a new request when publication preconditions are satisfied.';
 /** Recovery resolved durable state and left outstanding pending work untouched. */
 const RECOVERY_ONLY_PENDING_REASON = 'recovery pending: only existing journal state was reconciled. To apply pending files, retry with a new request when publication preconditions are satisfied.';
+/**
+ * A durable directory intent is terminal unless it PROVES this attempt's own
+ * plain directory. An intent that left no observable directory, one whose
+ * recorded identity is gone or different, and one that was never recorded are all
+ * retained: that mkdir is never re-issued, and nothing is adopted or removed.
+ */
+const DIRECTORY_INTERRUPTED_REASON = 'interrupted: a previous attempt may already have created this directory, so it is never created again, adopted, replaced or removed. Inspect the directory, then publish a new approved candidate.';
+/** A directory path that is already occupied is never adopted or replaced. */
+const DIRECTORY_TAKEN_REASON = 'unexpected path: the directory already exists, so it is never adopted, replaced or recursively removed; publish a candidate that does not create it.';
 
 type JournalState = 'pending' | 'intent' | 'applied' | 'interrupted';
 
@@ -423,6 +487,20 @@ interface JournalTrust {
   parents: ReadonlyMap<string, FileIdentity>;
 }
 
+/**
+ * Durable state of one approved directory creation. `identity` is the dev/ino of
+ * the plain directory this attempt created; it is written durably AFTER the
+ * exclusive mkdir and BEFORE any contained file effect, so only a recorded
+ * identity can ever prove that a directory is this attempt's own.
+ */
+type DirectoryState = 'pending' | 'intent' | 'applied' | 'interrupted';
+
+interface JournalDirectory {
+  path: string;
+  state: DirectoryState;
+  identity?: FileIdentity;
+}
+
 interface Journal {
   schema: typeof JOURNAL_SCHEMA;
   identity: string;
@@ -431,6 +509,8 @@ interface Journal {
   revision: number;
   trust: JournalTrust;
   entries: JournalEntry[];
+  /** Additive: a journal without this field (every older journal) has none. */
+  directories: JournalDirectory[];
 }
 
 interface FileIdentity { dev: bigint; ino: bigint }
@@ -445,6 +525,12 @@ interface ValidatedChange {
   after: PublicationEntry;
 }
 
+/** One validated directory creation; the key is also its journal key. */
+interface ValidatedDirectory {
+  key: string;
+  segments: string[];
+}
+
 interface Context {
   readonly input: IntegrationPublicationInput;
   readonly root: string;
@@ -454,6 +540,8 @@ interface Context {
   readonly journalDirectoryIdentity: FileIdentity;
   readonly identity: string;
   readonly changes: readonly ValidatedChange[];
+  /** Approved directory creations, shallowest first; empty for a file-only plan. */
+  readonly directories: readonly ValidatedDirectory[];
 }
 
 /** Validation outcome: one usable context, or the conflict result to return. */
@@ -561,12 +649,33 @@ function dirsOf(segments: readonly string[]): string[] {
   return dirs;
 }
 
-function requiredParents(entries: readonly { path: string }[]): Set<string> {
-  const required = new Set<string>();
-  for (const entry of entries) {
+/**
+ * Every parent directory of every change, file rows and directory rows alike.
+ * A planned directory is included (it is an ancestor of its contained files) but
+ * is NOT required to exist before publication: it is created by this plan.
+ */
+function changeAncestors(
+  entries: readonly { path: string }[], directories: readonly { path: string }[] = []
+): Set<string> {
+  const ancestors = new Set<string>();
+  for (const entry of [...entries, ...directories]) {
     for (const dir of dirsOf(entry.path.split('/'))) {
-      required.add(dir);
+      ancestors.add(dir);
     }
+  }
+  return ancestors;
+}
+
+/**
+ * The directories that must ALREADY exist and be pinned before any effect: every
+ * ancestor of every change except the directories this plan creates itself.
+ */
+function requiredParents(
+  entries: readonly { path: string }[], directories: readonly { path: string }[] = []
+): Set<string> {
+  const required = changeAncestors(entries, directories);
+  for (const directory of directories) {
+    required.delete(directory.path);
   }
   return required;
 }
@@ -582,7 +691,10 @@ function byPath(left: { path: string }, right: { path: string }): number {
  * a retry can only apply it while every pinned directory still exists as the
  * same plain directory.
  */
-function planOf(entries: readonly { path: string; before: PublicationEntry; after: PublicationEntry }[], trust: JournalTrust): string {
+function planOf(
+  entries: readonly { path: string; before: PublicationEntry; after: PublicationEntry }[], trust: JournalTrust,
+  directories: readonly { path: string }[] = []
+): string {
   const parents: (string | string[])[][] = [];
   for (const key of [...trust.parents.keys()].sort()) {
     const identity = trust.parents.get(key);
@@ -590,10 +702,17 @@ function planOf(entries: readonly { path: string; before: PublicationEntry; afte
       parents.push([key, [identityText(identity.dev), identityText(identity.ino)]]);
     }
   }
-  return digest({
+  const document: Record<string, unknown> = {
     entries: [...entries].sort(byPath).map(entry => [entry.path, entry.before, entry.after]),
     trust: { root: [identityText(trust.root.dev), identityText(trust.root.ino)], parents }
-  });
+  };
+  // ADDITIVE: a file-only plan keeps the exact digest it always had, so every
+  // older journal still validates. A plan that creates directories binds their
+  // canonical paths too, so a rolled-back journal cannot add, drop or swap one.
+  if (directories.length > 0) {
+    document.directories = [...directories].map(directory => directory.path).sort();
+  }
+  return digest(document);
 }
 
 /**
@@ -757,14 +876,15 @@ function collectTrust(context: Context, prepared: readonly Prepared[]): JournalT
  */
 function chainFromTrust(context: Context, trust: JournalTrust, segments: readonly string[]): readonly Ancestor[] | string {
   const chain: Ancestor[] = [{ path: context.root, identity: trust.root }];
-  let cursor = context.root;
   for (const dir of dirsOf(segments)) {
     const identity = trust.parents.get(dir);
     if (!identity) {
       return `untrusted directory: the publication journal pins no identity for ${JSON.stringify(dir)}.`;
     }
-    cursor = path.join(cursor, ...dir.split('/'));
-    chain.push({ path: cursor, identity });
+    // The journal key is the FULL root-relative directory path, so every element
+    // is joined from the root: joining it onto the previous element would repeat
+    // the prefix for every directory below the first level.
+    chain.push({ path: path.join(context.root, ...dir.split('/')), identity });
   }
   return chain;
 }
@@ -823,10 +943,15 @@ async function validateRequest(input: IntegrationPublicationInput): Promise<Vali
   if (!Array.isArray(input.changes)) {
     invalid('Publication changes must be an array.');
   }
-  if (input.changes.length > MAX_CHANGES) {
+  const rawDirectories = (input as { directories?: unknown }).directories;
+  if (rawDirectories !== undefined && !Array.isArray(rawDirectories)) {
+    invalid('Publication directories must be an array when they are supplied.');
+  }
+  const directoryRecords: readonly unknown[] = rawDirectories ?? [];
+  if (input.changes.length + directoryRecords.length > MAX_CHANGES) {
     // A capacity refusal is a RESULT, not a throw: no journal exists yet, so
-    // nothing can be stranded by it, and no journal can describe more entries
-    // than this bound allows.
+    // nothing can be stranded by it, and no journal can describe more rows than
+    // this bound allows.
     return {
       result: {
         state: 'conflict',
@@ -877,11 +1002,74 @@ async function validateRequest(input: IntegrationPublicationInput): Promise<Vali
   if (conflicts.length > 0) {
     return { result: { state: 'conflict', applied: [], conflicts } };
   }
+  // Directory rows: only an ABSENT -> directory creation is represented. A
+  // supplied transition that names anything else is refused instead of
+  // reinterpreted, so a removal or a type change can never be published as a
+  // creation.
+  const directories: ValidatedDirectory[] = [];
+  for (let index = 0; index < directoryRecords.length; index += 1) {
+    const raw = directoryRecords[index];
+    if (typeof raw !== 'object' || raw === null) {
+      conflicts.push({ path: '', reason: `Directory ${index + 1} is not an object.` });
+      continue;
+    }
+    const record = raw as { path?: unknown; before?: unknown; after?: unknown };
+    let segments: string[];
+    try {
+      segments = validatePath(record.path);
+    } catch (error) {
+      conflicts.push({ path: typeof record.path === 'string' ? record.path.slice(0, MAX_PATH_LENGTH) : '', reason: message(error) });
+      continue;
+    }
+    const key = segments.join('/');
+    if (record.before !== undefined && record.before !== null) {
+      conflicts.push({ path: key, reason: 'invalid directory change: only an absent path can be created as a directory.' });
+      continue;
+    }
+    if (record.after !== undefined) {
+      const after = record.after as { type?: unknown } | null;
+      if (after === null || typeof after !== 'object' || after.type !== 'directory') {
+        conflicts.push({ path: key, reason: 'invalid directory change: the approved result must be a plain directory.' });
+        continue;
+      }
+    }
+    const duplicate = compareKey(key);
+    if (seen.has(duplicate)) {
+      throw new WorkerError('invalid_publication', `The path ${JSON.stringify(key)} appears more than once.`);
+    }
+    seen.add(duplicate);
+    directories.push({ key, segments });
+  }
+  if (conflicts.length > 0) {
+    return { result: { state: 'conflict', applied: [], conflicts } };
+  }
+  // A file row can never be an ANCESTOR of a directory row: the file would have
+  // to be a directory at the same time. Nested creation the other way round - a
+  // created directory containing file rows - is exactly what a directory row is
+  // for.
+  for (const directory of directories) {
+    const folded = compareKey(directory.key);
+    const shadow = changes.find(change => {
+      const prefix = compareKey(change.key);
+      return prefix === folded || folded.startsWith(`${prefix}/`);
+    });
+    if (shadow) {
+      conflicts.push({
+        path: directory.key,
+        reason: `unsupported change: ${JSON.stringify(shadow.key)} is a file in this publication, so ${JSON.stringify(directory.key)} cannot be created beneath it.`
+      });
+    }
+  }
+  if (conflicts.length > 0) {
+    return { result: { state: 'conflict', applied: [], conflicts } };
+  }
   return {
     context: {
       input, root, rootIdentity: identityOf(rootStat), journalFile, journalDirectory,
       journalDirectoryIdentity: identityOf(journalDirectoryLink), identity: input.identity,
-      changes: [...changes].sort((left, right) => byPath({ path: left.key }, { path: right.key }))
+      changes: [...changes].sort((left, right) => byPath({ path: left.key }, { path: right.key })),
+      // Shallowest first: a parent directory is always created before a child.
+      directories: [...directories].sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0))
     }
   };
 }
@@ -896,9 +1084,10 @@ async function ancestorChain(context: Context, segments: readonly string[]): Pro
     return 'unsafe root: the workspace root is no longer the same plain directory.';
   }
   const chain: Ancestor[] = [{ path: context.root, identity: context.rootIdentity }];
-  let cursor = context.root;
   for (const dir of dirsOf(segments)) {
-    cursor = path.join(cursor, ...dir.split('/'));
+    // Joined from the root, exactly like chainFromTrust: the key is the full
+    // root-relative directory path, never a single component.
+    const cursor = path.join(context.root, ...dir.split('/'));
     const stat = await lstatOrNull(cursor);
     if (!stat) {
       return `unavailable directory: parent directory ${JSON.stringify(dir)} does not exist.`;
@@ -920,7 +1109,7 @@ async function verifyAncestors(ancestors: readonly Ancestor[]): Promise<string |
   for (const ancestor of ancestors) {
     const stat = await lstatOrNull(ancestor.path);
     if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) {
-      return 'unsafe directory: a parent directory is missing or is no longer a plain directory.';
+      return `unsafe directory: ${JSON.stringify(path.relative(ancestors[0].path, ancestor.path).split(path.sep).join('/') || '.')} is missing or is no longer a plain directory.`;
     }
     if (!sameIdentity(identityOf(stat), ancestor.identity)) {
       return 'unsafe directory: a parent directory is no longer the same directory.';
@@ -1148,7 +1337,7 @@ function sameLocation(left: Location, right: Location): boolean {
  * that cannot be resolved for any other reason is reported, so an unresolvable
  * document is never silently assumed to be a different file.
  */
-async function editorReason(documents: readonly OpenDocument[], target: string): Promise<string | undefined> {
+export async function editorReason(documents: readonly OpenDocument[], target: string): Promise<string | undefined> {
   const expected = compareKey(path.resolve(target));
   let destination: Location | undefined;
   for (const document of documents) {
@@ -1156,7 +1345,7 @@ async function editorReason(documents: readonly OpenDocument[], target: string):
       continue;
     }
     if (compareKey(path.resolve(document.path)) === expected) {
-      return `open editor: ${document.path} is open in an editor; close or save it before publication.`;
+      return `open editor: ${document.path} is open in an editor; save any desired changes, then close it before publication.`;
     }
     if (!destination) {
       const resolved = await resolveLocation(target);
@@ -1170,7 +1359,7 @@ async function editorReason(documents: readonly OpenDocument[], target: string):
       return resolved.reason;
     }
     if (sameLocation(resolved.location, destination)) {
-      return `open editor: ${document.path} is a filesystem alias of ${target}, which is open in an editor; close or save it before publication.`;
+      return `open editor: ${document.path} is a filesystem alias of ${target}, which is open in an editor; save any desired changes, then close it before publication.`;
     }
   }
   return undefined;
@@ -1308,6 +1497,208 @@ async function preflight(context: Context, change: ValidatedChange, trusted?: re
   return check.ok ? prepared : { path: change.key, reason: check.reason };
 }
 
+/**
+ * The live preconditions of one directory creation, evaluated immediately before
+ * the mkdir: the editor guard first (its alias resolution awaits), then the
+ * pinned ancestor proof, then the absence proof, then the inventory re-read. An
+ * existing entry - a file, an empty directory, a symlink or a junction - is a
+ * retryable conflict. Nothing is ever adopted, replaced or removed.
+ */
+async function checkDirectoryAbsent(
+  context: Context, target: string, ancestors: readonly Ancestor[]
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  context.input.authorize();
+  const documents = openDocumentsOf(context.input);
+  const inventory = inventoryOf(documents);
+  context.input.authorize();
+  const editor = await editorReason(documents, target);
+  if (editor) {
+    return { ok: false, reason: editor };
+  }
+  context.input.authorize();
+  const unsafe = await verifyAncestors(ancestors);
+  if (unsafe) {
+    return { ok: false, reason: unsafe };
+  }
+  const existing = await lstatOrNull(target);
+  if (existing) {
+    return {
+      ok: false,
+      reason: existing.isSymbolicLink()
+        ? 'unsafe path: the directory path is a symbolic link or junction, so it is never adopted, replaced or removed.'
+        : DIRECTORY_TAKEN_REASON
+    };
+  }
+  if (inventoryOf(openDocumentsOf(context.input)) !== inventory) {
+    return { ok: false, reason: EDITOR_INVENTORY_REASON };
+  }
+  return { ok: true };
+}
+
+/** One preflighted directory creation: its validated row, target and pinned chain. */
+interface PreparedDirectory {
+  directory: ValidatedDirectory;
+  target: string;
+  ancestors: readonly Ancestor[];
+}
+
+/** Read-only preflight of one pending directory creation, before any mkdir. */
+async function preflightDirectory(
+  context: Context, directory: ValidatedDirectory, trusted: readonly Ancestor[] | string
+): Promise<PreparedDirectory | Conflict> {
+  context.input.authorize();
+  const target = path.join(context.root, ...directory.segments);
+  if (path.relative(context.root, target).split(path.sep).join('/') !== directory.key) {
+    return { path: directory.key, reason: 'unsafe path: the canonical path escapes the workspace root.' };
+  }
+  if (typeof trusted === 'string') {
+    return { path: directory.key, reason: trusted };
+  }
+  const unsafe = await verifyAncestors(trusted);
+  if (unsafe) {
+    return { path: directory.key, reason: unsafe };
+  }
+  const check = await checkDirectoryAbsent(context, target, trusted);
+  return check.ok ? { directory, target, ancestors: trusted } : { path: directory.key, reason: check.reason };
+}
+
+/** The observed identity of a directory this attempt created, or a proven refusal. */
+type DirectoryOutcome = { ok: true; identity: FileIdentity } | { ok: false; reason: string };
+
+/**
+ * Performs exactly ONE directory creation: a single component, exclusively, and
+ * only on a path proved absent under the pinned chain immediately before the
+ * call. `mkdir` without `recursive` is the whole effect, so a concurrently
+ * created entry (file, directory or link) is never replaced and nothing is ever
+ * removed. An EEXIST is a PROVEN non-effect and stays retryable; any other
+ * failure - and a post-mkdir observation that is not this attempt's own plain
+ * directory - is an UNKNOWN outcome and is thrown, so the caller records the row
+ * as `interrupted` and it is never re-issued.
+ */
+async function createDirectory(context: Context, prepared: PreparedDirectory): Promise<DirectoryOutcome> {
+  const check = await checkDirectoryAbsent(context, prepared.target, prepared.ancestors);
+  if (!check.ok) {
+    return { ok: false, reason: check.reason };
+  }
+  context.input.authorize();
+  try {
+    await fs.mkdir(prepared.target, DIRECTORY_MODE);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      // Proven: this mkdir created nothing, so the row stays retryable.
+      return {
+        ok: false,
+        reason: 'unexpected path: the directory appeared before it could be created, so it is never adopted or replaced.'
+      };
+    }
+    throw error;
+  }
+  await syncDirectory(path.dirname(prepared.target));
+  const stat = await lstatOrNull(prepared.target);
+  if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) {
+    // The created component is not observable as this attempt's own plain
+    // directory: the outcome is uncertain and must stay retained, never re-issued.
+    throw new WorkerError('publication_conflict', `Directory creation for ${JSON.stringify(prepared.directory.key)} cannot be observed as a plain directory; it is recorded as interrupted and never re-issued.`);
+  }
+  return { ok: true, identity: identityOf(stat) };
+}
+
+/** Proof of one durable directory intent; a directory is never re-created. */
+type DirectoryProof = { done: true; identity: FileIdentity } | { done: false; detail: string };
+
+/**
+ * Proof-only resolution of one durable directory intent, under exactly the pinned
+ * ancestor identities used everywhere else. It NEVER creates anything: only the
+ * plain directory that still matches this attempt's recorded identity proves the
+ * intent applied. An absent path, a non-directory, a link, an unrecorded
+ * directory and a different directory all stay unproved, so the row becomes
+ * terminal `interrupted` and is retained.
+ */
+async function proveDirectory(
+  context: Context, trust: JournalTrust, directory: JournalDirectory
+): Promise<DirectoryProof> {
+  const segments = directory.path.split('/');
+  const chain = chainFromTrust(context, trust, segments);
+  if (typeof chain === 'string') {
+    return { done: false, detail: chain };
+  }
+  const unsafe = await verifyAncestors(chain);
+  if (unsafe) {
+    return { done: false, detail: unsafe };
+  }
+  const stat = await lstatOrNull(path.join(context.root, ...segments));
+  if (!stat) {
+    return { done: false, detail: 'the directory is absent' };
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    return { done: false, detail: 'the path is not a plain directory' };
+  }
+  const identity = identityOf(stat);
+  if (!directory.identity || !sameIdentity(identity, directory.identity)) {
+    return { done: false, detail: 'the directory is not the one this attempt recorded' };
+  }
+  return { done: true, identity };
+}
+
+/**
+ * The pinned identities a FRESH journal needs before its first effect: every
+ * ancestor that already exists, and nothing else. A planned directory that does
+ * NOT exist yet cannot be pinned here and is pinned by its own row immediately
+ * after the mkdir; a planned directory that DOES already exist is pinned with its
+ * current identity, so the preflight refuses it by identity as already taken
+ * instead of reporting a missing chain.
+ */
+async function trustPlan(
+  context: Context, changes: readonly { key: string }[], directories: readonly { key: string }[]
+): Promise<{ trust: JournalTrust } | Conflict> {
+  const planned = new Set(directories.map(directory => directory.key));
+  const parents = new Map<string, FileIdentity>();
+  const ancestors = changeAncestors(
+    changes.map(change => ({ path: change.key })), directories.map(directory => ({ path: directory.key }))
+  );
+  for (const dir of [...ancestors].sort()) {
+    context.input.authorize();
+    const stat = await lstatOrNull(path.join(context.root, ...dir.split('/')));
+    if (!stat) {
+      if (planned.has(dir)) {
+        continue;
+      }
+      return { path: dir, reason: `unavailable directory: parent directory ${JSON.stringify(dir)} does not exist.` };
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      return { path: dir, reason: `unsafe directory: ${JSON.stringify(dir)} is not a plain directory.` };
+    }
+    parents.set(dir, identityOf(stat));
+  }
+  return { trust: { root: context.rootIdentity, parents } };
+}
+
+/**
+ * Pins every directory this attempt CREATED, from the exact identity recorded
+ * after its mkdir, so a contained file can only ever be published through the
+ * same plain directory. Returns undefined when nothing had to be added, so a
+ * plan without directory rows never gains a journal revision.
+ */
+function withDirectoryIdentities(
+  trust: JournalTrust, directories: readonly JournalDirectory[]
+): JournalTrust | undefined {
+  const parents = new Map(trust.parents);
+  let changed = false;
+  for (const directory of directories) {
+    const identity = directory.identity;
+    if (directory.state !== 'applied' || identity === undefined) {
+      continue;
+    }
+    const existing = parents.get(directory.path);
+    if (existing && sameIdentity(existing, identity)) {
+      continue;
+    }
+    parents.set(directory.path, identity);
+    changed = true;
+  }
+  return changed ? { root: trust.root, parents } : undefined;
+}
+
 /** Best-effort directory flush; Windows cannot fsync a directory handle. */
 async function syncDirectory(directory: string): Promise<void> {
   try {
@@ -1361,17 +1752,39 @@ function entryDocument(entry: JournalEntry): Record<string, unknown> {
 }
 
 /**
+ * The persisted shape of one directory row. Every row carries its `identity`
+ * field explicitly: null while the mkdir has not been observed, otherwise the
+ * exact dev/ino pair encoded as decimal strings exactly like every other identity
+ * in the file.
+ */
+function directoryDocument(directory: JournalDirectory): Record<string, unknown> {
+  return {
+    path: directory.path,
+    state: directory.state,
+    identity: directory.identity ? identityDocument(directory.identity) : null
+  };
+}
+
+/**
  * The ONE journal encoding: the durable write, its defensive write bound and the
  * worst-case capacity check all use this exact serialization, so the journal this
- * module refuses is exactly one its own recovery could not read back.
+ * module refuses is exactly one its own recovery could not read back. The
+ * `directories` field is ADDITIVE and omitted when the plan creates none, so a
+ * file-only journal is byte-identical to the one every older build wrote and
+ * reads back.
  */
 function serializeJournal(
-  identity: string, root: string, plan: string, revision: number, trust: JournalTrust, entries: readonly JournalEntry[]
+  identity: string, root: string, plan: string, revision: number, trust: JournalTrust, entries: readonly JournalEntry[],
+  directories: readonly JournalDirectory[] = []
 ): string {
-  return JSON.stringify({
+  const document: Record<string, unknown> = {
     schema: JOURNAL_SCHEMA, identity, root, plan, revision, trust: trustDocument(trust),
     entries: entries.map(entryDocument)
-  });
+  };
+  if (directories.length > 0) {
+    document.directories = directories.map(directoryDocument);
+  }
+  return JSON.stringify(document);
 }
 
 /** The longest persisted per-file state; a journal revision never exceeds it. */
@@ -1391,13 +1804,21 @@ const WORST_STAGE: JournalStage = { name: WORST_STAGING_NAME, identity: WORST_ID
  * revision - is what makes a committed journal readable again; it is evaluated
  * before the first journal write and before any destination effect.
  */
-function maximumJournalBytes(identity: string, root: string, trust: JournalTrust, entries: readonly JournalEntry[]): number {
+function maximumJournalBytes(
+  identity: string, root: string, trust: JournalTrust, entries: readonly JournalEntry[],
+  directories: readonly JournalDirectory[] = []
+): number {
   const worst = entries.map(entry => ({
     ...entry,
     state: WORST_JOURNAL_STATE,
     stage: entry.after === null ? undefined : WORST_STAGE
   }));
-  return Buffer.byteLength(serializeJournal(identity, root, WORST_PLAN_DIGEST, Number.MAX_SAFE_INTEGER, trust, worst), 'utf8');
+  // Every directory row at its longest state and a maximum-width identity, so the
+  // bound never depends on how far this publication has progressed.
+  const worstDirectories = directories.map(directory => ({
+    path: directory.path, state: WORST_JOURNAL_STATE as DirectoryState, identity: WORST_IDENTITY
+  }));
+  return Buffer.byteLength(serializeJournal(identity, root, WORST_PLAN_DIGEST, Number.MAX_SAFE_INTEGER, trust, worst, worstDirectories), 'utf8');
 }
 
 /**
@@ -1405,9 +1826,9 @@ function maximumJournalBytes(identity: string, root: string, trust: JournalTrust
  * parent keys collectTrust() will pin, each with a maximum-width identity, so the
  * bound never depends on which directories happen to exist.
  */
-function estimatedTrust(entries: readonly JournalEntry[]): JournalTrust {
+function estimatedTrust(entries: readonly JournalEntry[], directories: readonly JournalDirectory[] = []): JournalTrust {
   const parents = new Map<string, FileIdentity>();
-  for (const key of requiredParents(entries)) {
+  for (const key of changeAncestors(entries, directories)) {
     parents.set(key, WORST_IDENTITY);
   }
   return { root: WORST_IDENTITY, parents };
@@ -1436,14 +1857,17 @@ const totalCapacityReason = (bytes: number): string =>
  * and leaves the previous revision (for example the durable `intent`) intact,
  * so the next attempt uses proof-only recovery instead of an unguarded record.
  */
-async function persistJournal(context: Context, journal: Journal, entries: JournalEntry[], authorize: boolean): Promise<void> {
+async function persistJournal(
+  context: Context, journal: Journal, entries: JournalEntry[], authorize: boolean,
+  directories: readonly JournalDirectory[] = journal.directories
+): Promise<void> {
   if (authorize) {
     context.input.authorize();
   }
   await verifyJournalDirectory(context);
-  const plan = planOf(entries, journal.trust);
+  const plan = planOf(entries, journal.trust, directories);
   const revision = journal.revision + 1;
-  const text = serializeJournal(journal.identity, journal.root, plan, revision, journal.trust, entries);
+  const text = serializeJournal(journal.identity, journal.root, plan, revision, journal.trust, entries, directories);
   // Defensive write bound, independent of the capacity check that runs before
   // the first write: a revision is never renamed into place when it would exceed
   // the bound its own recovery enforces. The previous revision stays intact and
@@ -1456,6 +1880,7 @@ async function persistJournal(context: Context, journal: Journal, entries: Journ
   journal.plan = plan;
   journal.revision = revision;
   journal.entries = entries;
+  journal.directories = [...directories];
 }
 
 /**
@@ -1525,6 +1950,28 @@ async function writeIntent(context: Context, journal: Journal, key: string, name
 async function writeStageIdentity(context: Context, journal: Journal, key: string, stage: JournalStage): Promise<void> {
   const entries = journal.entries.map(entry => (entry.path === key ? { ...entry, stage } : entry));
   await persistJournal(context, journal, entries, true);
+}
+
+/**
+ * Writes one directory row's durable state. `identity` is passed only after this
+ * attempt's own mkdir was observed; omitting it (a retryable `pending` row, or an
+ * `intent` before its effect) stores `identity: null`, which proves nothing and is
+ * never adopted. An `interrupted` row keeps whatever identity it had, so the
+ * record of what was observed is never dropped.
+ */
+async function writeDirectoryState(
+  context: Context, journal: Journal, key: string, state: DirectoryState, identity?: FileIdentity
+): Promise<void> {
+  const directories = journal.directories.map(directory => {
+    if (directory.path !== key) {
+      return directory;
+    }
+    if (state === 'interrupted') {
+      return { ...directory, state };
+    }
+    return identity === undefined ? { path: directory.path, state } : { path: directory.path, state, identity };
+  });
+  await persistJournal(context, journal, journal.entries, true, directories);
 }
 
 /**
@@ -1965,7 +2412,9 @@ async function reconcileStage(
   return (await stagePathAbsent(context, chain, staging)) ? { state: 'cleared' } : { state: 'unproved', staging };
 }
 
-function parseTrust(record: unknown, entries: readonly JournalEntry[]): JournalTrust | string {
+function parseTrust(
+  record: unknown, entries: readonly JournalEntry[], directories: readonly JournalDirectory[] = []
+): JournalTrust | string {
   if (typeof record !== 'object' || record === null || Array.isArray(record)) {
     return 'the publication journal trust record is missing.';
   }
@@ -2002,9 +2451,12 @@ function parseTrust(record: unknown, entries: readonly JournalEntry[]): JournalT
       return message(error);
     }
   }
-  const required = requiredParents(entries);
-  if (parents.size !== required.size) {
-    return 'the publication journal pins a different set of parent directories than its entries require.';
+  const allowed = changeAncestors(entries, directories);
+  const required = requiredParents(entries, directories);
+  for (const key of parents.keys()) {
+    if (!allowed.has(key)) {
+      return `the publication journal pins ${JSON.stringify(key)}, which is not a parent directory of any change.`;
+    }
   }
   for (const key of required) {
     if (!parents.has(key)) {
@@ -2016,6 +2468,11 @@ function parseTrust(record: unknown, entries: readonly JournalEntry[]): JournalT
 
 function changeSignatures(entries: readonly { path: string; before: PublicationEntry; after: PublicationEntry }[]): string {
   return [...entries].sort(byPath).map(entry => JSON.stringify([entry.path, entry.before, entry.after])).join('\n');
+}
+
+/** Order-independent identity of one journal's set of directory creations. */
+function directorySignatures(directories: readonly { path: string }[]): string {
+  return [...directories].map(directory => JSON.stringify([directory.path])).sort().join('\n');
 }
 
 function parseJournal(text: string, context: Context): Journal | string {
@@ -2104,17 +2561,75 @@ function parseJournal(text: string, context: Context): Journal | string {
     }
     entries.push({ path: key, state: entry.state as JournalState, before, after, stage });
   }
-  const trust = parseTrust(record.trust, entries);
+  // ADDITIVE directory rows. A journal without the field is a file-only journal
+  // written by any older build, and is accepted unchanged. A present field must
+  // describe this publication's own directory creations exactly.
+  const rawDirectories = record.directories;
+  const directories: JournalDirectory[] = [];
+  if (rawDirectories !== undefined) {
+    if (!Array.isArray(rawDirectories) || rawDirectories.length > MAX_CHANGES) {
+      return 'the publication journal directory entries are malformed or out of bounds.';
+    }
+    const seenDirectories = new Set<string>();
+    for (const raw of rawDirectories) {
+      if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+        return 'a publication journal directory entry is not an object.';
+      }
+      const directory = raw as Record<string, unknown>;
+      for (const key of Object.keys(directory)) {
+        if (!JOURNAL_DIRECTORY_KEYS.has(key)) {
+          return `a publication journal directory entry has an unknown field ${JSON.stringify(key)}.`;
+        }
+      }
+      if (typeof directory.path !== 'string') {
+        return 'a publication journal directory entry path is not a string.';
+      }
+      let segments: string[];
+      try {
+        segments = validatePath(directory.path);
+      } catch {
+        return `the publication journal contains an invalid directory path ${JSON.stringify(directory.path)}.`;
+      }
+      const key = segments.join('/');
+      const duplicate = compareKey(key);
+      if (key !== directory.path || seenDirectories.has(duplicate) || seen.has(duplicate)) {
+        return `the publication journal contains a non-canonical or duplicate directory path ${JSON.stringify(directory.path)}.`;
+      }
+      seenDirectories.add(duplicate);
+      if (typeof directory.state !== 'string' || !DIRECTORY_STATES.includes(directory.state as DirectoryState)) {
+        return `the publication journal directory state for ${JSON.stringify(key)} is not supported.`;
+      }
+      if (directory.identity === undefined) {
+        return `the publication journal directory entry for ${JSON.stringify(key)} omits its identity field; a current journal encodes an unobserved directory as null.`;
+      }
+      let identity: FileIdentity | undefined;
+      if (directory.identity !== null) {
+        try {
+          identity = normalizeIdentity(directory.identity, 'journal directory');
+        } catch {
+          return `the publication journal directory entry for ${JSON.stringify(key)} has an invalid identity.`;
+        }
+      }
+      if (directory.state === 'applied' && identity === undefined) {
+        return `the applied publication directory ${JSON.stringify(key)} has no recorded identity.`;
+      }
+      directories.push({ path: key, state: directory.state as DirectoryState, identity });
+    }
+  }
+  const trust = parseTrust(record.trust, entries, directories);
   if (typeof trust === 'string') {
     return trust;
   }
-  if (typeof record.plan !== 'string' || record.plan !== planOf(entries, trust)) {
+  if (typeof record.plan !== 'string' || record.plan !== planOf(entries, trust, directories)) {
     return 'the publication journal plan does not match its own entries and directory identities.';
   }
   if (changeSignatures(entries) !== changeSignatures(context.changes.map(change => ({ path: change.key, before: change.before, after: change.after })))) {
     return 'the publication journal describes different changes; it is never rewritten.';
   }
-  return { schema: JOURNAL_SCHEMA, identity: context.identity, root: context.root, plan: record.plan, revision, trust, entries };
+  if (directorySignatures(directories) !== directorySignatures(context.directories.map(directory => ({ path: directory.key })))) {
+    return 'the publication journal describes different directory creations; it is never rewritten.';
+  }
+  return { schema: JOURNAL_SCHEMA, identity: context.identity, root: context.root, plan: record.plan, revision, trust, entries, directories };
 }
 
 async function loadJournal(context: Context): Promise<{ journal?: Journal; conflict?: Conflict }> {
@@ -2161,7 +2676,10 @@ async function loadJournal(context: Context): Promise<{ journal?: Journal; confl
 }
 
 function appliedPaths(journal: Journal): string[] {
-  return journal.entries.filter(entry => entry.state === 'applied').map(entry => entry.path);
+  return [
+    ...journal.entries.filter(entry => entry.state === 'applied').map(entry => entry.path),
+    ...journal.directories.filter(directory => directory.state === 'applied').map(directory => directory.path)
+  ].sort();
 }
 
 function conflictResult(journal: Journal, conflicts: Conflict[]): IntegrationPublicationResult {
@@ -2226,7 +2744,23 @@ async function runPublication(
       return { state: 'conflict', applied: [], conflicts: [{ path: context.journalFile, reason: `journal conflict: the pinned workspace root is not this workspace root (${rootCheck}).` }] };
     }
   }
-  // 1. Staging reconciliation and intent resolution, under the pinned ancestor
+  // 1a. Durable DIRECTORY intents are resolved first, by proof only: a contained
+  //     file's pinned parent chain only exists once its directory was created, so
+  //     the row must settle before any file proof runs. An intent is never
+  //     re-issued and never removed: an unproved one becomes terminal
+  //     `interrupted` and is retained.
+  for (const directory of [...journal.directories]) {
+    if (directory.state !== 'intent') {
+      continue;
+    }
+    context.input.authorize();
+    const proof = await proveDirectory(context, journal.trust, directory);
+    await writeDirectoryState(
+      context, journal, directory.path, proof.done ? 'applied' : 'interrupted',
+      proof.done ? proof.identity : undefined
+    );
+  }
+  // 1b. Staging reconciliation and intent resolution, under the pinned ancestor
   //    identities. A row whose state is already terminal (`interrupted`) is
   //    never re-proved and never replayed: only a staging entry its durable
   //    record still describes is proved and removed, at zero new pending effects
@@ -2303,6 +2837,11 @@ async function runPublication(
     }
   }
   const conflicts: Conflict[] = [];
+  for (const directory of journal.directories) {
+    if (directory.state === 'interrupted') {
+      conflicts.push({ path: directory.path, reason: DIRECTORY_INTERRUPTED_REASON });
+    }
+  }
   for (const entry of journal.entries) {
     if (entry.state === 'interrupted') {
       conflicts.push({ path: entry.path, reason: INTERRUPTED_REASON });
@@ -2325,7 +2864,8 @@ async function runPublication(
     // applied paths are preserved; outstanding pending work is a retryable
     // structured conflict, never a fresh journal and never an effect.
     const applied = appliedPaths(journal);
-    if (journal.entries.every(entry => entry.state === 'applied')) {
+    if (journal.entries.every(entry => entry.state === 'applied')
+      && journal.directories.every(directory => directory.state === 'applied')) {
       return { state: 'applied', applied, conflicts: [] };
     }
     return { state: 'conflict', applied, conflicts: [{ path: ROOT_SCOPE_PATH, reason: RECOVERY_ONLY_PENDING_REASON }] };
@@ -2343,10 +2883,89 @@ async function runPublication(
     return conflictResult(journal, [{ path: ROOT_SCOPE_PATH, reason: totalCapacityReason(declared) }]);
   }
   const journalBytes = maximumJournalBytes(
-    journal.identity, journal.root, fresh ? estimatedTrust(journal.entries) : journal.trust, journal.entries
+    journal.identity, journal.root, fresh ? estimatedTrust(journal.entries, journal.directories) : journal.trust,
+    journal.entries, journal.directories
   );
   if (journalBytes > MAX_JOURNAL_BYTES) {
     return conflictResult(journal, [{ path: context.journalFile, reason: journalCapacityReason(journalBytes) }]);
+  }
+
+  // 2b. DIRECTORY CREATIONS FIRST, so every contained file change meets a real,
+  //     pinned parent directory. A plan without directory rows skips this whole
+  //     phase and keeps its historical one-write ordering.
+  const pendingDirectories = journal.directories.filter(directory => directory.state === 'pending');
+  if (fresh && pendingDirectories.length > 0) {
+    // An mkdir is an effect, so the complete plan - every ancestor that already
+    // exists, pinned - is durable BEFORE the first one, exactly like a file
+    // effect. A preflight failure after this point therefore leaves a retryable
+    // journal whose rows are all still pending: nothing was created.
+    const trust = await trustPlan(context, context.changes, context.directories);
+    if ('reason' in trust) {
+      return conflictResult(journal, [trust]);
+    }
+    journal.trust = trust.trust;
+    await persistJournal(context, journal, journal.entries.map(entry => ({ ...entry, state: 'pending' as JournalState })), true);
+    await notifyJournalReady(context.input);
+  }
+  // Each directory row is preflighted, created and PINNED before the next one is
+  // examined, so a nested row's pinned chain contains the plain directory its
+  // parent row just created. Rows are never preflighted in bulk: a later row must
+  // never be checked against a chain that does not exist yet, and a contained file
+  // must never start against an unpinned parent.
+  for (const directory of pendingDirectories) {
+    context.input.authorize();
+    const change = context.directories.find(candidate => candidate.key === directory.path);
+    if (!change) {
+      return conflictResult(journal, [{ path: directory.path, reason: 'journal conflict: the pending directory is not part of this publication.' }]);
+    }
+    const chain = chainFromTrust(context, journal.trust, change.segments);
+    const preflight = typeof chain === 'string'
+      ? { path: directory.path, reason: chain }
+      : await preflightDirectory(context, change, chain);
+    if ('reason' in preflight) {
+      // This row starts no effect, and no row beneath it may start one either.
+      conflicts.push(preflight);
+      break;
+    }
+    // The durable intent precedes the mkdir, so a crash can never leave an
+    // unrecorded creation: the row is resolved by proof from then on, and only a
+    // row that is still `pending` ever starts one.
+    await writeDirectoryState(context, journal, change.key, 'intent');
+    // The caller's own durable intent checkpoint covers this revision too.
+    await notifyJournalIntent(context.input, journal.revision);
+    let outcome: DirectoryOutcome;
+    try {
+      outcome = await createDirectory(context, preflight);
+    } catch (error) {
+      // The mkdir's outcome is UNKNOWN. It is recorded as terminal `interrupted`
+      // - retained, never re-issued, never removed - and the failure propagates.
+      await writeDirectoryState(context, journal, change.key, 'interrupted').catch(() => undefined);
+      throw error;
+    }
+    if (!outcome.ok) {
+      // A PROVEN non-effect (the path was taken before the mkdir): nothing was
+      // created, so this row stays retryable and no file under it is started.
+      await writeDirectoryState(context, journal, change.key, 'pending');
+      conflicts.push({ path: change.key, reason: outcome.reason });
+      break;
+    }
+    // The exact created identity is pinned in memory and made durable in ONE
+    // write, BEFORE the next row is preflighted and before any contained file
+    // effect can start.
+    journal.trust = withDirectoryIdentities(
+      journal.trust, [{ path: change.key, state: 'applied', identity: outcome.identity }]
+    ) ?? journal.trust;
+    await writeDirectoryState(context, journal, change.key, 'applied', outcome.identity);
+  }
+  if (conflicts.length > 0) {
+    return conflictResult(journal, conflicts);
+  }
+  // Directories proved applied by PROOF-ONLY recovery are pinned here, so a
+  // resumed publication publishes its contained files only through them.
+  const extended = withDirectoryIdentities(journal.trust, journal.directories);
+  if (extended !== undefined) {
+    journal.trust = extended;
+    await persistJournal(context, journal, journal.entries, true);
   }
 
   // 3. Read-only preflight of every pending entry before the first effect.
@@ -2359,7 +2978,7 @@ async function runPublication(
     if (!change) {
       return conflictResult(journal, [{ path: entry.path, reason: 'journal conflict: the pending entry is not part of this publication.' }]);
     }
-    const chain = fresh ? undefined : chainFromTrust(context, journal.trust, change.segments);
+    const chain = fresh && journal.directories.length === 0 ? undefined : chainFromTrust(context, journal.trust, change.segments);
     if (typeof chain === 'string') {
       conflicts.push({ path: entry.path, reason: chain });
       continue;
@@ -2376,8 +2995,9 @@ async function runPublication(
   }
 
   // 4. The complete plan, including every pinned directory identity, is
-  //    durable before the first destination changes.
-  if (fresh) {
+  //    durable before the first destination changes. A plan that creates
+  //    directories already persisted that journal before its first mkdir.
+  if (fresh && journal.directories.length === 0) {
     journal.trust = collectTrust(context, prepared);
     await persistJournal(context, journal, journal.entries.map(entry => ({ ...entry, state: 'pending' as JournalState })), true);
     // The journal is durable BEFORE the caller's latch is persisted and before
@@ -2484,7 +3104,7 @@ async function publish(input: IntegrationPublicationInput): Promise<IntegrationP
     // pressure, so this is a retryable conflict rather than a fresh plan.
     return { state: 'conflict', applied: [], conflicts: [{ path: ROOT_SCOPE_PATH, reason: NO_RECOVERY_JOURNAL_REASON }] };
   }
-  if (context.changes.length === 0) {
+  if (context.changes.length === 0 && context.directories.length === 0) {
     return { state: 'applied', applied: [], conflicts: [] };
   }
   const journal: Journal = {
@@ -2494,7 +3114,8 @@ async function publish(input: IntegrationPublicationInput): Promise<IntegrationP
     plan: '',
     revision: 0,
     trust: { root: context.rootIdentity, parents: new Map<string, FileIdentity>() },
-    entries: context.changes.map(change => ({ path: change.key, state: 'pending', before: change.before, after: change.after }))
+    entries: context.changes.map(change => ({ path: change.key, state: 'pending', before: change.before, after: change.after })),
+    directories: context.directories.map(directory => ({ path: directory.key, state: 'pending' as DirectoryState }))
   };
   return runPublication(context, journal, true, false);
 }

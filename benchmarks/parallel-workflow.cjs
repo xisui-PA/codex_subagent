@@ -1208,6 +1208,149 @@ function runSyncCapture(command, args, cwd, timeoutMs) {
  * referenced and isolation is unchanged. The returned record carries the exact
  * hash, size and cost of this fixture preparation step.
  */
+// ---------------------------------------------------------------------------
+// Repository input capture (shared by both benchmark fixtures)
+// ---------------------------------------------------------------------------
+
+/**
+ * Directory names that are NEVER fixture input, at any depth.
+ *
+ * They are generated output of a build/test/lint/package run, the private
+ * scratch namespace, or an editor/VCS private area - exactly the trees the
+ * production private view excludes. A nonignored untracked source module must
+ * still be captured; a generated or private tree must not.
+ */
+const REPOSITORY_INPUT_EXCLUDED_SEGMENTS = Object.freeze([
+  '.artifacts',
+  'node_modules',
+  'dist',
+  '.test-build',
+  '.git',
+  '.vscode',
+  '.codex'
+]);
+/** Largest single captured input file; past it the fixture copy refuses loudly. */
+const REPOSITORY_INPUT_MAX_FILE_BYTES = 4 * 1024 * 1024;
+/** Bound on the whole captured input set, so a runaway tree cannot copy forever. */
+const REPOSITORY_INPUT_MAX_FILES = 4000;
+
+const isExcludedRepositoryInput = file => String(file).split('/').some(segment => REPOSITORY_INPUT_EXCLUDED_SEGMENTS.includes(segment));
+
+/**
+ * Git pathspecs that hand the SAME exclusions to `git ls-files`, so an excluded
+ * tree is never even enumerated: `:(exclude,glob)**\/<name>/**` matches the name
+ * at any depth and `:(exclude,glob)**\/<name>` its plain-file form. They are kept
+ * aligned with REPOSITORY_INPUT_EXCLUDED_SEGMENTS by construction, and the
+ * JavaScript filter below stays as the authoritative final guard.
+ */
+const REPOSITORY_INPUT_PATHSPECS = [
+  ':/',
+  ...REPOSITORY_INPUT_EXCLUDED_SEGMENTS.flatMap(name => [
+    ':(exclude,glob)**/' + name + '/**',
+    ':(exclude,glob)**/' + name
+  ])
+];
+
+/**
+ * Every CURRENT repository input file for one temporary fixture, as a sorted
+ * list of repository-relative POSIX paths.
+ *
+ * The list is the union of exactly three bounded sources:
+ *
+ * 1. `git ls-files -z` - the tracked tree of THIS worktree, so uncommitted
+ *    prior fixes are what gets copied.
+ * 2. `git ls-files -z --others --exclude-standard` - untracked files that git
+ *    does NOT ignore. This is what the old hard-coded `extras` list approximated:
+ *    a new source module that an existing source imports but that was never
+ *    `git add`ed used to be silently omitted, so the fixture could not compile.
+ * 3. `additional` - extra explicit paths the caller needs (for example a
+ *    helper the fixture generation itself writes).
+ *
+ * Everything is then filtered through REPOSITORY_INPUT_EXCLUDED_SEGMENTS, so a
+ * nonignored untracked `node_modules`/`.artifacts`-style path can never leak the
+ * private profile, an install tree or generated output into the fixture. The
+ * SAME exclusions are also passed to git as exclusion pathspecs, so such a tree
+ * is not enumerated at all (this checkout keeps an unignored `.artifacts/` tree
+ * of retained logs). The result is de-duplicated and sorted, so the capture is
+ * deterministic.
+ */
+function captureRepositoryInputs(repository, additional) {
+  const extra = Array.isArray(additional) ? additional.filter(entry => typeof entry === 'string' && entry !== '') : [];
+  const listing = args => runSyncCapture('git', args, repository, 30000);
+  const tracked = listing(['ls-files', '-z', '--cached', '--'].concat(REPOSITORY_INPUT_PATHSPECS));
+  if (tracked.exitCode !== 0) {
+    throw new Error('git ls-files failed in ' + repository + ': ' + tail(tracked.stderr, 600));
+  }
+  // The EXCLUSION pathspecs bound this enumeration in git itself: this checkout
+  // has an untracked `.artifacts/` tree holding retained logs and fixtures, and
+  // enumerating it before a JavaScript filter would cost time and risk the
+  // bounded output buffer. The common case (a real ignore rule) is already
+  // handled by `--exclude-standard`; these pathspecs cover the case where such a
+  // tree is not ignored.
+  const untracked = listing(['ls-files', '-z', '--others', '--exclude-standard', '--'].concat(REPOSITORY_INPUT_PATHSPECS));
+  if (untracked.exitCode !== 0) {
+    throw new Error('git ls-files --others failed in ' + repository + ': ' + tail(untracked.stderr, 600));
+  }
+  const split = text => String(text).split('\u0000').filter(entry => entry !== '');
+  const candidate = new Set([...split(tracked.stdout), ...split(untracked.stdout), ...extra]);
+  const files = [...candidate].filter(file => !isExcludedRepositoryInput(file)).sort();
+  if (files.length === 0) {
+    throw new Error('The repository input capture found no capturable files in ' + repository + '.');
+  }
+  if (files.length > REPOSITORY_INPUT_MAX_FILES) {
+    throw new Error('The repository input capture is not bounded: ' + files.length + ' files (limit '
+      + REPOSITORY_INPUT_MAX_FILES + ') in ' + repository + '.');
+  }
+  return files;
+}
+
+/**
+ * Copy every captured input into `root` and report the EXACT hash of the bytes
+ * that were really written.
+ *
+ * The hash list is a manifest of the copy, not of the source: each `sha256` is
+ * recomputed from the bytes handed to `writeFile` (and re-read from the target
+ * when `verify` is set), so a manifest entry can never claim a hash the fixture
+ * does not contain. It is side-effect free for the source repository - it never
+ * writes, touches or removes anything there, and excluding a path is the only
+ * thing that ever happens to an excluded tree.
+ */
+async function copyRepositoryInputs(repository, root, files, options) {
+  const verify = Boolean(options && options.verify);
+  const fileHashes = [];
+  const fileBytes = [];
+  let totalBytes = 0;
+  for (const file of files) {
+    const source = path.join(repository, file);
+    const target = path.join(root, file);
+    const bytes = await fs.readFile(source);
+    if (bytes.length > REPOSITORY_INPUT_MAX_FILE_BYTES) {
+      throw new Error('Repository input ' + file + ' is ' + bytes.length + ' bytes (limit '
+        + REPOSITORY_INPUT_MAX_FILE_BYTES + '); the fixture copy is bounded.');
+    }
+    const digest = sha256(bytes);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, bytes);
+    if (verify) {
+      const copied = sha256(await fs.readFile(target));
+      if (copied !== digest) {
+        throw new Error('The copied fixture file ' + file + ' does not carry the captured bytes ('
+          + copied + ' != ' + digest + ').');
+      }
+    }
+    totalBytes += bytes.length;
+    fileHashes.push([file, digest]);
+    fileBytes.push([file, bytes.length]);
+  }
+  return {
+    files: files.length,
+    bytes: totalBytes,
+    digest: sha256(JSON.stringify(fileHashes)),
+    fileHashes,
+    fileBytes
+  };
+}
+
 async function packDependency(root, options) {
   const args = ['pack', DEPENDENCY_SOURCE_ARGUMENT].concat(PACK_FLAGS);
   const run = runSyncCapture(options.npm, args, root, 60000);
@@ -1530,7 +1673,7 @@ async function runBenchmark(options, build, artifacts) {
     comparison: null,
     storage: null,
     endToEnd: null,
-    cleanup: { brokerCloseMs: null, tmpDir: null, tmpRemoved: false, retainedTmpDir: null, closeError: null },
+    cleanup: { brokerCloseMs: null, tmpDir: null, tmpRemoved: false, retainedTmpDir: null, runnerMaterialBase: null, closeError: null },
     unavailable: initialUnavailable(),
     limitations: artifacts.limitations,
     definitions: DEFINITIONS
@@ -1539,6 +1682,14 @@ async function runBenchmark(options, build, artifacts) {
   report.cleanup.tmpDir = base;
   const root = path.join(base, 'project');
   await fs.mkdir(root, { recursive: true });
+  // Runner material lives INSIDE this fixture and is injected explicitly, so
+  // the benchmark never touches the real per-user profile directory. The
+  // synthetic approveCommand below stays restrictive (`isInside(base, cwd)`):
+  // injecting the base is what makes a source cwd pass that existing rule, and
+  // no approval rule is relaxed anywhere.
+  const runnerMaterialBasePath = path.join(base, 'material');
+  await fs.mkdir(runnerMaterialBasePath, { recursive: true });
+  report.cleanup.runnerMaterialBase = runnerMaterialBasePath;
   report.project = { fixtureRoot: root, ...(await writeProject(root, options)) };
   process.env.BENCH_NPM = options.npm;
 
@@ -1600,11 +1751,19 @@ async function runBenchmark(options, build, artifacts) {
     resourcesEnabled: () => true,
     resources: () => ({ ...build.governor.resourceDefaults, enabled: true }),
     resourceDirectory: path.join(base, 'resources'),
+    // Existing internal seam (`WorkerBrokerOptions.runnerMaterialBase`): runner
+    // material directories are created under the temporary fixture base instead
+    // of the user's local app data, and material cleanup then stays inside the
+    // retained/deleted diagnostic namespace. The production rule that decides
+    // WHERE material lives is unchanged; only its base is injected.
+    runnerMaterialBase: () => runnerMaterialBasePath,
     runners: () => ({ enabled: true, capacity: options.capacity, maxQueue: options.maxQueue }),
     files: {
       canWrite: () => true,
       allowShell: () => true,
       approveCommand: async (command, cwd) => {
+        // Unchanged restrictive rule: a command is approved only for a cwd
+        // inside this fixture base.
         const allowed = isInside(base, cwd);
         state.approvals.push({ command, cwd, allowed });
         return allowed;
@@ -2196,6 +2355,19 @@ async function runBenchmark(options, build, artifacts) {
       report.status = 'failed';
     }
   }
+  // Diagnostic-namespace rule: the fixture base (and therefore the injected
+  // runner material base inside it) is removed ONLY when the run passed,
+  // broker close succeeded and --keep was not passed; otherwise it is retained
+  // as evidence and its path is reported. The same base that carries the
+  // injected material base is the one that is retained or deleted here.
+  if (report.status === 'ok' && report.cleanup.closeError === null && !options.keep && base) {
+    await removeTree(base).catch(error => {
+      report.status = 'failed';
+      report.cleanup.tmpRemoved = false;
+      report.cleanup.retainedTmpDir = base;
+      report.error = { message: 'Could not remove the temporary fixture directory: ' + messageOf(error), stack: null };
+    });
+  }
   return report;
 }
 
@@ -2211,6 +2383,7 @@ function limitations(options) {
     'A folder file: specifier is deliberately not used: npm 12.2.2 on Windows installs such a folder dependency as a node_modules junction even with --install-links, which is neither a copied install nor measurable. Tarball installs produce a plain copied directory on Windows and POSIX.',
     'Only the manager download cache directory is shared between leases; installed trees and build output are lease-local and never reused.',
     'Runner pool capacity, maxQueue and the resource-governor limits are configured explicitly within the production bounds. No production cap is raised and no code path is bypassed.',
+    'The runner material base is injected from the existing internal WorkerBrokerOptions seam and rooted inside the temporary fixture, so no runner material is written to the real per-user profile directory; material cleanup therefore stays inside the retained or deleted diagnostic namespace. The synthetic approveCommand keeps its unchanged restrictive `isInside(base, cwd)` rule.',
     'Queue wait is derived from benchmark request timestamps and the durable lease createdAt; the scripted-model turn adds a small constant overhead that is included rather than removed.',
     'The producers touch disjoint paths, so this run measures conflict-free integration effort; it never injects merge conflicts.',
     'The parallel round runs before the sequential baseline, so the baseline can benefit from a warmer OS page cache. It never benefits from a reused node_modules tree: every lease proves the tree was absent before install.'
@@ -2311,6 +2484,10 @@ async function main() {
   }
   const tmpDir = report.cleanup ? report.cleanup.tmpDir : null;
   report.cleanup = report.cleanup || {};
+  // Original lifecycle order: the temporary namespace (which also holds the
+  // injected runner material base) is REMOVED and its outcome RECORDED before
+  // the report is serialized, so the emitted JSON states whether it was really
+  // removed. A failure, a close error or --keep retains it for diagnosis.
   if (report.status === 'ok' && report.cleanup.closeError === null && !options.keep && tmpDir) {
     try {
       await removeTree(tmpDir);
@@ -2326,7 +2503,7 @@ async function main() {
     report.cleanup.tmpRemoved = false;
     report.cleanup.retainedTmpDir = tmpDir;
     if (report.status !== 'ok') {
-      report.cleanup.retainedForEvidence = 'The temporary fixture directory is kept after a failure so the materialized project, private view store and runner records stay inspectable.';
+      report.cleanup.retainedForEvidence = 'The temporary fixture directory is kept after a failure so the materialized project, private view store, runner material and runner records stay inspectable.';
     } else if (options.keep) {
       report.cleanup.retainedForEvidence = '--keep was passed, so the successful fixture directory was retained.';
     }
@@ -2360,5 +2537,9 @@ module.exports = {
   census,
   parseArguments,
   resolveBuild,
+  captureRepositoryInputs,
+  copyRepositoryInputs,
+  REPOSITORY_INPUT_EXCLUDED_SEGMENTS,
+  REPOSITORY_INPUT_PATHSPECS,
   runBenchmark
 };

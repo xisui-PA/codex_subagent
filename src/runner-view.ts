@@ -141,7 +141,7 @@ function staleBaseline(message: string): never {
 
 const sha256 = (value: Buffer | string): string => createHash('sha256').update(value).digest('hex');
 const isProtectedName = (name: string): boolean => PROTECTED_COMPONENT_NAMES.has(name.toLowerCase());
-const isOutputName = (name: string): boolean => EXCLUDED_DIRECTORY_NAMES.has(name.toLowerCase());
+const isOutputName = (name: string): boolean => EXCLUDED_DIRECTORY_NAMES.has(name.toLowerCase()) || name.toLowerCase() === '.test-build';
 const hasControl = (value: string): boolean =>
   [...value].some(character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127);
 

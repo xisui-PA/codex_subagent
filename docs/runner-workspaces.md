@@ -1,21 +1,22 @@
-# Isolated runner workspaces (implemented, opt-in)
+# Isolated runner workspaces (implemented, configurable)
 
 Bounded private shell for workers that are bound to an isolated view. It is a
 separate surface from the legacy workspace shell: unbound legacy workers keep
 their existing approval behavior, and nothing here upgrades them.
 
-Runner execution is opt-in and off by default. It applies only to a bound
-worker whose view flags are enabled, and it never falls back to live workspace
-files or to legacy shell routing.
+Runner execution applies only to a bound worker whose view flags are enabled,
+and it never falls back to live workspace files or to legacy shell routing. It
+is enabled by default and can be turned off only by an explicit User Settings
+disable.
 
 ## Settings
 
 All three are User-only (machine/global) settings read from the global value, so
-a repository cannot enable them.
+a repository cannot change them.
 
 | Setting (prefix `codexSubagent.`) | Default | Meaning |
 | --- | --- | --- |
-| `isolatedViews.runners.enabled` | `false` | Enables bounded private shell for bound isolated workers. Read live: turning it off returns `isolated_shell_unavailable` without creating runner storage or execution |
+| `isolatedViews.runners.enabled` | `true` | Bounded private shell for bound isolated workers; disable it explicitly in User Settings. Read live: turning it off returns `isolated_shell_unavailable` without creating runner storage or execution |
 | `isolatedViews.runners.capacity` | `2` | Durable runner slots per canonical root, integer 1–8 |
 | `isolatedViews.runners.maxQueue` | `32` | Bounded FIFO queue of waiting requests per canonical root, integer 0–256; overflow is an explicit capacity error |
 
@@ -76,6 +77,45 @@ workspace command:
   revision 0 never validates revision 1; the after version describes the import,
   not the command's input.
 - Nothing here validates, accepts or integrates a task board record.
+
+## Short material roots (Windows)
+
+A long `globalStorage/.../workspaces/<id>/runners/pool/slots/<slot>/<lease>/source`
+prefix can push a command directory past the legacy Windows path limit even
+when this extension itself uses long-path-capable Node APIs, because a child
+tool may not. With an absolute `LOCALAPPDATA` the manager therefore
+materializes physical leases under a short per-user root:
+
+- `<LOCALAPPDATA>/codex-subagent/run/<12hex store digest>/<full lease id>/s`
+  is the command source directory, and `.../t` is its lease-local temp
+  directory. The full 32-hex lease id is kept; only the store prefix is
+  shortened, and the lease root itself is the physical lease directory.
+- The digest prefix is only a name. One versioned registration in the
+  `SessionStore` (`runner-material.json`) records the canonical store, its
+  full SHA-256 digest and the exact root, and the root carries an owner marker
+  with the same identity, so a digest-prefix collision, a copied
+  registration or a replaced root fails closed instead of sharing files.
+  The registration is persisted before any external directory exists, and it
+  is written inside the same registered-store write fence, so accounting never
+  observes a transient unowned root or an uncharged marker.
+- A persisted registration always wins, so changing or losing `LOCALAPPDATA`
+  never switches roots and never orphans material files. Without one, only
+  Windows with a usable absolute base creates a new registration; other
+  platforms and profiles without a usable base keep the in-store layout.
+- Everything else stays where it was: the pool journal, results, manager
+  caches and the aggregate runner scope. Leases recorded without material
+  fields keep their exact legacy paths forever - existing, active,
+  quarantined or uncertain trees are never moved.
+- Release, cleanup, recovery, a failed reservation and released-tombstone
+  collection all act on the record's exact physical directory and never
+  traverse a root or managed-parent junction. Nested links inside a lease are
+  still unlinked as leaves, so outside targets stay untouched. Unknown
+  material children are reported in `unknownEntries` and preserved, never
+  adopted or deleted, and a missing journal beside material children fails
+  closed rather than starting a fresh pool over them.
+- This lowers compatibility risk; it does not make arbitrary child tools
+  support arbitrarily deep trees. A command that itself creates components
+  beyond the tool's own limit still fails the same way it would anywhere.
 
 ## Pool, slots and queue
 
@@ -296,3 +336,17 @@ publish work. Integration remains a separate explicit coordinator workflow,
 described in [coordinator integration](integration.md). How a coordinator and its
 workers combine runner evidence with board agreements and sealed checkpoints is
 described in [parallel workflow](parallel-workflow.md).
+
+## Concurrent accounting and generated test output
+
+A store census can overlap a drained lease's directory removal. Transient
+`EPERM`, `EACCES` and `EBUSY` read failures use a bounded retry with a
+fresh non-following `lstat` each time. A path that disappears can finish the
+sample; a persistent access denial still fails accounting. No command or effect
+is replayed, and unknown storage is never reported as empty.
+
+New `.test-build` directories are ephemeral test output, like new dependency
+and build directories, and are not imported. Already captured output-named paths
+and ordinary files keep the existing source-import rules. Private file tools use
+character offsets and character limits, not line numbers; continue a read with
+its returned `nextOffset` and refresh the full-file hash before patching.

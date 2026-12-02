@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { planManualIsolated, startManualIsolated } from './manual-startup';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -24,7 +25,7 @@ import type { WorkerDeleteScope, WorkerDeleteSummary, WorkerDeleteTarget } from 
 import { TaskBoardTree } from './task-board-view';
 import { prepareRuntime, register, repairRegistration } from './registration';
 import { WorkerBroker, unpack } from './runtime';
-import { readResourceConfig } from './resource-governor';
+import { readResourceConfig, readUserBoolean } from './resource-governor';
 import { readRunnerHostConfig } from './isolated-view-host';
 import type { RunnerHostConfig } from './isolated-view-host';
 import { Mutex } from './storage';
@@ -41,15 +42,16 @@ class WorkerTree implements vscode.TreeDataProvider<TreeNode> {
   readonly onDidChangeTreeData = this.change.event;
   sessions: SessionHeader[] = [];
   refresh(sessions: SessionHeader[]): void {
-    // The host polls even when workers are idle. Rebuild the VS Code tree
-    // only when its visible rows, grouping or order change.
+    // Keep rows in creation order as workers update, newest first.
+    sessions = [...sessions].sort((a, b) => b.createdAt.localeCompare(a.createdAt)
+      || (a.workspaceRoot || '').localeCompare(b.workspaceRoot || '') || a.id.localeCompare(b.id));
+    // Refresh for status/title changes or structural changes to the tree.
+    // Activity, model and permission updates do not redraw worker rows.
     const changed = sessions.length !== this.sessions.length || sessions.some((session, index) => {
       const previous = this.sessions[index];
       return session.id !== previous.id || session.workspaceRoot !== previous.workspaceRoot
         || session.ownerId !== previous.ownerId || session.ownerLabel !== previous.ownerLabel
-        || session.title !== previous.title || session.state !== previous.state
-        || session.model.name !== previous.model.name || session.permission !== previous.permission
-        || session.activity !== previous.activity;
+        || session.title !== previous.title || session.state !== previous.state;
     });
     this.sessions = sessions;
     if (changed) {
@@ -122,37 +124,32 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
   context.subscriptions.push(log, tree, models, status,
     workersView,
     vscode.window.createTreeView('codexSubagent.models', { treeDataProvider: models, dragAndDropController: models, canSelectMany: true }));
-  // Task board: opt-in and read-only, driven only by the User-level setting.
-  // inspect().globalValue is deliberate: the effective value could come from a
-  // repository, and a checkout must never enable the board.
-  const boardTree = new TaskBoardTree();
-  const boardEnabled = (): boolean => {
+  // Task board: read-only records, driven only by the User-level setting.
+  // Every feature flag below is inspect().globalValue with the DOCUMENTED
+  // DEFAULT as its fallback: the effective value could come from a repository,
+  // and a checkout must never enable or disable these features for the user.
+  // An absent User setting therefore uses package.json's default (enabled);
+  // only an explicit User `false` opts out, and any read exception fails closed.
+  const trusted = (key: string, fallback: boolean): boolean => {
     try {
-      return vscode.workspace.getConfiguration('codexSubagent').inspect<boolean>('taskBoard.enabled')?.globalValue === true;
+      return readUserBoolean(k => vscode.workspace.getConfiguration('codexSubagent').inspect(k), key, fallback);
     } catch {
       return false;
     }
   };
+  const boardTree = new TaskBoardTree();
+  const boardEnabled = (): boolean => trusted('taskBoard.enabled', true);
   /**
-   * Durable team mail is a second, narrower opt-in: the machine-level
+   * Durable team mail is a narrower gate: the machine-level
    * taskBoard.messaging.enabled flag, honored only from User Settings and only
    * while the board itself is enabled. The runtime re-reads it on every call, so
    * toggling it needs no host restart and never interrupts a worker.
    */
-  const messagingEnabled = (): boolean => {
-    try {
-      return boardEnabled() && vscode.workspace.getConfiguration('codexSubagent').inspect<boolean>('taskBoard.messaging.enabled')?.globalValue === true;
-    } catch {
-      return false;
-    }
-  };
-  const isolatedViewsEnabled = (): boolean => {
-    try {
-      return vscode.workspace.getConfiguration('codexSubagent').inspect<boolean>('isolatedViews.enabled')?.globalValue === true;
-    } catch {
-      return false;
-    }
-  };
+  const messagingEnabled = (): boolean =>
+    boardEnabled() && trusted('taskBoard.messaging.enabled', true);
+  const isolatedViewsEnabled = (): boolean => trusted('isolatedViews.enabled', true);
+  const integrationEnabled = (): boolean => trusted('isolatedViews.integration.enabled', true);
+  const resourcesEnabled = (): boolean => trusted('resources.enabled', true);
   // Physical runners: User level only, exactly like the flags above. The shared
   // reader inspects globalValue exclusively, so a repository value can never
   // enable execution or widen the slot/queue bounds of a checkout.
@@ -319,9 +316,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
         taskBoardEnabled: boardEnabled,
         messagingEnabled,
         isolatedViewsEnabled,
-        integrationEnabled: () => vscode.workspace.getConfiguration('codexSubagent').inspect<boolean>('isolatedViews.integration.enabled')?.globalValue === true,
+        integrationEnabled,
         runners: runnerHostConfig,
-        resourcesEnabled: () => vscode.workspace.getConfiguration('codexSubagent').inspect<boolean>('resources.enabled')?.globalValue === true,
+        resourcesEnabled,
         resources: () => readResourceConfig(key => vscode.workspace.getConfiguration('codexSubagent').inspect(key)),
         openDocuments: () => vscode.workspace.textDocuments.filter(document => document.isDirty
           && (document.uri.scheme === 'file' || (document.isUntitled && path.isAbsolute(document.uri.fsPath))))
@@ -470,11 +467,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
     prepare: async (workspaceRoot, input) => unpack(await requireBroker().invoke(workspaceRoot, 'ui_board_delete_prepare', input)),
     invoke: async (workspaceRoot, name, args) => unpack(await requireBroker().invoke(workspaceRoot, name, args)),
     confirm: async (message, detail) => await vscode.window.showWarningMessage(message, { modal: true, detail }, 'Delete') === 'Delete',
-    pick: async choices => await vscode.window.showQuickPick(choices, {
+    pick: async choices => vscode.window.showQuickPick(choices, {
       title: kind === 'task' ? 'Delete a task record' : 'Delete a team record',
       placeHolder: 'Only the board record is removed; no worker, artifact or retained resource is deleted.'
     }),
-    info: message => { void vscode.window.showInformationMessage(message); },
+    info: message => {
+      void vscode.window.showInformationMessage(message);
+    },
     refresh: refreshBoard,
     seed: () => randomUUID()
   });
@@ -650,6 +649,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
       }
       root = folder.detail;
     }
+    const mode = await vscode.window.showQuickPick([
+      { label: 'Standalone worker', detail: 'Works in the live workspace using the existing worker flow.', isolated: false },
+      { label: 'Isolated worker', detail: 'Shared snapshot, private edits and governed startup; requires User feature settings.', isolated: true }
+    ], { title: 'New worker: workspace mode' });
+    if (!mode) {
+      return;
+    }
     const task = await vscode.window.showInputBox({ title: 'New worker task', prompt: 'Describe the task and supply relevant paths/context.' }); if (!task?.trim()) {
       return;
     }
@@ -672,7 +678,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
     const choice = await vscode.window.showQuickPick(choices, { title: 'Worker model' }); if (!choice) {
       return;
     }
-    const worker = unpack<{ id: string }>(await current.invoke(root, 'subagent_spawn', { requestId: randomUUID(), ownerId: 'manual', ownerLabel: 'Manual tasks', task, permission, ...(choice.model ? { model: choice.model.id } : {}) }));
+    const plan = mode.isolated ? await planManualIsolated(current, root, task, {
+      flags: { board: boardEnabled(), views: isolatedViewsEnabled(), resources: resourcesEnabled() },
+      pick: async (items, title) => vscode.window.showQuickPick(items, { title }),
+      input: async (title, prompt) => vscode.window.showInputBox({ title, prompt }),
+      unavailable: async message => {
+        const selected = await vscode.window.showWarningMessage(message, 'Open User Settings');
+        if (selected) {
+          await vscode.commands.executeCommand('workbench.action.openSettings', '@ext:xisui-pa.codex-subagent');
+        }
+      },
+      dirtyEditors: vscode.workspace.textDocuments.filter(document => document.isDirty).length
+    }) : undefined;
+    if (mode.isolated && !plan) {
+      return;
+    }
+    const worker = plan ? await startManualIsolated(current, root, plan, permission, choice.model?.id)
+      : unpack<{ id: string }>(await current.invoke(root, 'subagent_spawn', { requestId: randomUUID(), ownerId: 'manual', ownerLabel: 'Manual tasks', task, permission, ...(choice.model ? { model: choice.model.id } : {}) }));
     const session = await current.session(root, worker.id); await vscode.commands.executeCommand('codexSubagent.openWorker', { kind: 'worker', session });
   });
   command('openWorker', async arg => {
@@ -708,6 +730,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
       }
       if (message.action === 'discard') {
         await control(latest, 'subagent_discard_queued');
+      }
+      if (message.action === 'privateDiff' && message.submissionId && message.path) {
+        const change = unpack<{ path: string; before: string; after: string }>(await requireBroker().invoke(root, 'ui_private_diff', { id: latest.id, submissionId: message.submissionId, path: message.path }));
+        const before = vscode.Uri.parse(`codex-worker-diff:/${randomUUID()}/${encodeURIComponent(path.basename(change.path))}?before`);
+        const after = vscode.Uri.parse(`codex-worker-diff:/${randomUUID()}/${encodeURIComponent(path.basename(change.path))}?after`);
+        snapshots.set(before.toString(), change.before); snapshots.set(after.toString(), change.after);
+        await vscode.commands.executeCommand('vscode.diff', before, after, `Sealed worker change: ${path.basename(change.path)}`);
       }
       if (message.action === 'diff' && message.changeId) {
         await diff(latest, message.changeId);
@@ -814,13 +843,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
   // The helper never stops, resumes or creates a worker, never touches board
   // records, and refreshes the trees once at the end.
   const workerDeletePorts = {
-    session: async (workspaceRoot: string, id: string) => await requireBroker().session(workspaceRoot, id),
+    session: async (workspaceRoot: string, id: string) => requireBroker().session(workspaceRoot, id),
     remove: async (workspaceRoot: string, id: string, ownerId: string | undefined): Promise<void> => {
       unpack(await requireBroker().invoke(workspaceRoot, 'subagent_delete', { id, ...(ownerId ? { ownerId } : {}) }));
     },
     confirm: async (message: string, detail: string): Promise<boolean> =>
       await vscode.window.showWarningMessage(message, { modal: true, detail }, 'Delete') === 'Delete',
-    info: (message: string): void => { void vscode.window.showInformationMessage(message); },
+    info: (message: string): void => {
+      void vscode.window.showInformationMessage(message);
+    },
     refresh
   };
   const reportWorkerDelete = (summary: WorkerDeleteSummary): void => {
@@ -942,13 +973,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
     }
     void refresh();
   }));
-  // Opting in or out changes only the board: no broker restart, no model or
-  // permission reconfiguration, and running workers are never interrupted.
+  // A feature toggle change never restarts the broker or reconfigures models and
+  // permissions. Resource changes republish policy; any board-related flag
+  // refreshes only the board context and view, and isolating changes only the
+  // next decision point reads (running workers are never interrupted).
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(event => {
     if (event.affectsConfiguration('codexSubagent.resources')) {
       broker?.settingsChanged();
     }
-    if (!event.affectsConfiguration('codexSubagent.taskBoard.enabled')) {
+    if (!['taskBoard.enabled', 'taskBoard.messaging.enabled', 'isolatedViews.enabled', 'isolatedViews.integration.enabled', 'isolatedViews.runners.enabled']
+      .some(key => event.affectsConfiguration(`codexSubagent.${key}`))) {
       return;
     }
     syncBoardContext();

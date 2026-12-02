@@ -40,6 +40,7 @@ export interface BoardRefSummary {
   version: number;
   /** Clipped label; the full label is in the record. */
   labelPreview?: string;
+  superseded?: boolean;
 }
 
 /** Metadata-only validation verdict tied to an exact candidate version. */
@@ -96,6 +97,12 @@ export interface BoardTaskSummary {
   /** Newest verdicts, so the latest version is always visible; count is the total. */
   validations: BoardValidationSummary[];
   validationsCount: number;
+  /**
+   * Size of the archived (rework) audit trail, a count only. The archived
+   * verdict records themselves stay in the full record: they never authorize
+   * acceptance and are bounded by their own capacity.
+   */
+  validationHistoryCount: number;
   history: BoardHistorySummary;
   /** True when any text was clipped or any detail list was shortened. */
   truncated: boolean;
@@ -151,7 +158,7 @@ function summarizeValidation(entry: BoardTask['validations'][number]): BoardVali
 function summarizeTask(task: BoardTask): BoardTaskSummary {
   const criteria = kept(task.acceptanceCriteria, summaryLimits.criteria).map(text => clip(text, summaryLimits.criteriaPreview));
   const blockers = kept(task.blockers, summaryLimits.blockers).map(text => clip(text, summaryLimits.blockerPreview));
-  const candidates = tail(task.candidates, summaryLimits.refs).map(summarizeRef);
+  const candidates = tail(task.candidates, summaryLimits.refs).map(ref => ({ ...summarizeRef(ref), ...(task.candidateSupersessions?.some(link => link.previous.id === ref.id && link.previous.version === ref.version) ? { superseded: true } : {}) }));
   const contracts = tail(task.agreedContracts, summaryLimits.refs).map(summarizeRef);
   const validations = tail(task.validations, summaryLimits.validations).map(summarizeValidation);
   const truncated =
@@ -188,6 +195,7 @@ function summarizeTask(task: BoardTask): BoardTaskSummary {
     contractsCount: task.agreedContracts.length,
     validations,
     validationsCount: task.validations.length,
+    validationHistoryCount: task.validationHistory?.length ?? 0,
     history: {
       retained: task.history.entries.length,
       lastSequence: task.history.lastSequence,

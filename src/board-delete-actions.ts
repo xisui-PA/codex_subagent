@@ -144,7 +144,7 @@ export function boardDeleteChoices(statuses: readonly BoardWorkspaceStatus[], ki
   return choices;
 }
 
-const oneLine = (value: string): string => value.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 120);
+const oneLine = (value: string): string => value.replace(/\p{Cc}+/gu, ' ').trim().slice(0, 120);
 
 function validatePrepared(value: unknown, request: BoardDeleteRequest): PreparedBoardDeletion {
   if (!value || typeof value !== 'object') {
@@ -184,7 +184,7 @@ function confirmation(prepared: PreparedBoardDeletion, workspaceRoot: string): {
   }
   return {
     message: `Delete team “${oneLine(prepared.name)}”?`,
-    detail: `${where}\n\nThis permanently removes the team record and ends live membership authorization. Administer retained resources BEFORE deleting if you need them. Tasks are never deleted with the team, and existing tasks, active work or an unreleased integration attempt block deletion.`
+    detail: `${where}\n\nThis permanently removes the team record and ends live membership authorization. Release and collect this team’s private views and evidence pins BEFORE deleting; retained resources block deletion so their administration remains available. Tasks are never deleted with the team, and existing tasks, active work or an unreleased integration attempt block deletion.`
   };
 }
 

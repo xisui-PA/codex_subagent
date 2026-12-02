@@ -117,6 +117,10 @@ async function startFlow(t, captured) {
   for (const [name, text] of Object.entries(captured)) {
     await fs.writeFile(path.join(root, name), text);
   }
+  // The runner material base is fixture-owned, so this flow never materializes
+  // a lease tree into the real per-user profile directory.
+  const materialBase = path.join(base, 'la');
+  await fs.mkdir(materialBase);
   const state = {
     // Real governor and real runner; the board, views and integration are live opt-ins.
     config: { ...resourceDefaults, enabled: true },
@@ -136,6 +140,7 @@ async function startFlow(t, captured) {
     taskBoardEnabled: () => true, isolatedViewsEnabled: () => true, integrationEnabled: () => true,
     resourcesEnabled: () => true, resources: () => state.config, resourceDirectory: path.join(base, 'resources'),
     runners: () => ({ enabled: true, capacity: 1, maxQueue: 8 }),
+    runnerMaterialBase: () => materialBase,
     files: {
       canWrite: () => true, allowShell: () => true,
       // A real approval prompt: it only ever approves a command whose cwd stays
@@ -433,21 +438,41 @@ test('two selected task artifacts are integrated, validated, accepted and applie
   const collected = await call('subagent_resource_collect', { ownerId, teamId: team.id });
   assert.ok(collected.results.leases > 0, `released leases were not collected: ${JSON.stringify(collected)}`);
   assert.deepEqual(collected.results.removed, [], 'collection without result ids removes no runner result');
-  // The result's own immutable execution directory names its lease source in
-  // the exact canonical `<pool>/slots/<slot>/<leaseId>/source` shape, anchored
-  // to the configured pool directory rather than to any lease record, so the
-  // earlier stopped lease cannot invalidate this evidence.
-  const poolDirectory = path.dirname(path.dirname(path.dirname(path.dirname(noteRun.attempt.executionDirectory))));
-  assert.equal(path.basename(poolDirectory), 'pool');
-  const sourceParts = path.relative(poolDirectory, noteRun.attempt.executionDirectory).split(path.sep);
-  assert.equal(sourceParts.length, 4, `unexpected lease source depth: ${JSON.stringify(sourceParts)}`);
-  assert.equal(sourceParts[0], 'slots');
-  assert.match(sourceParts[1], /^(?:0|[1-7])$/, 'the slot directory must be a canonical physical slot');
-  assert.equal(sourceParts[2], noteRun.attempt.leaseId);
-  assert.equal(sourceParts[3], 'source');
+  // The result's own immutable execution directory names its lease source in one
+  // of the two accepted shapes, anchored to authority the fixture holds rather
+  // than to any lease record, so the earlier stopped lease cannot invalidate this
+  // evidence:
+  //   legacy   `<store>/runners/pool/slots/<slot>/<leaseId>/source`
+  //   material `<base>/codex-subagent/run/<12hex>/<leaseId>/s`
+  const store = fixture.broker.local.get(root).store.directory;
+  const runnerRoot = path.join(store, 'runners');
+  const poolDirectory = path.join(runnerRoot, 'pool');
+  assert.equal(path.basename(runnerRoot), 'runners');
+  const executionDirectory = noteRun.attempt.executionDirectory;
+  const legacyParts = path.relative(poolDirectory, executionDirectory).split(path.sep);
+  const registered = JSON.parse(await fs.readFile(path.join(store, 'runner-material.json'), 'utf8').catch(() => 'null'));
+  const materialRun = registered === null ? undefined : path.join(registered.root, noteRun.attempt.leaseId);
+  if (materialRun !== undefined && path.resolve(executionDirectory) === path.resolve(materialRun, 's')) {
+    // New layout: the registered root is this store's, the lease id is complete
+    // and the source is the short `s` child of the full lease directory.
+    assert.equal(registered.store, store);
+    assert.equal(path.basename(path.dirname(registered.root)), 'run');
+    assert.equal(path.basename(path.dirname(path.dirname(registered.root))), 'codex-subagent');
+    assert.equal(path.resolve(registered.root).startsWith(path.join(fixture.base, 'la') + path.sep), true);
+    assert.match(path.basename(registered.root), /^[a-f0-9]{12}$/);
+    assert.equal(path.basename(materialRun), noteRun.attempt.leaseId);
+    assert.equal(noteRun.attempt.leaseId.length, 32);
+    assert.equal(path.dirname(materialRun), registered.root);
+    t.diagnostic(`validation evidence uses the registered short material layout (${executionDirectory.length} chars)`);
+  } else {
+    assert.equal(legacyParts.length, 4, `unexpected lease source depth: ${JSON.stringify(legacyParts)}`);
+    assert.equal(legacyParts[0], 'slots');
+    assert.match(legacyParts[1], /^(?:0|[1-7])$/, 'the slot directory must be a canonical physical slot');
+    assert.equal(legacyParts[2], noteRun.attempt.leaseId);
+    assert.equal(legacyParts[3], 'source');
+  }
   // The exact durable result the validation will name is still on disk after
   // its lease row was collected.
-  const runnerRoot = path.dirname(poolDirectory);
   const recordDirectory = path.join(runnerRoot, 'results', 'results');
   const resultFiles = await fs.readdir(recordDirectory).catch(() => []);
   assert.ok(resultFiles.includes(`${noteRun.id}.json`),

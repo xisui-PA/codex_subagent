@@ -492,3 +492,24 @@ test('6) disk growth: 16 unchanged workers add no base copies; changed payloads 
   assert.deepEqual(await readOf(3), changed2);
   assert.deepEqual(await readOf(5), original, 'other workers are unaffected');
 });
+
+
+test('worker review and diffs stay on the sealed revision while private editing advances', async t => {
+  const fx = await fixture(t);
+  await fs.writeFile(path.join(fx.root, 'base.txt'), '\ufefforiginal');
+  const snapshot = await createCasSnapshot(fx, { ownerId: OWNER, teamId: TEAM, requestId: 'review-base', selectionKey: 'default' });
+  const binder = binderOf(fx, 'review-worker', snapshot.id);
+  const record = await fx.views.bind(binder.input('review-bind'), async () => {});
+  const binding = { teamId: TEAM, snapshotId: snapshot.id, overlayId: record.overlayId };
+  assert.equal((await fx.views.workerReview(binding, binder.identity)).changedCount, null);
+  await fx.views.edit(binding, binder.identity, async (view, put) => view.tree.write('base.txt', await put(Buffer.from('sealed')), 6, (await view.read('base.txt')).hash));
+  const seal = await fx.views.seal(binding, binder.identity, { requestId: 'review-seal', expectedRevision: 1 });
+  await fx.views.edit(binding, binder.identity, async (view, put) => view.tree.write('base.txt', await put(Buffer.from('newer')), 5, (await view.read('base.txt')).hash));
+  const review = await fx.views.workerReview(binding, binder.identity);
+  assert.equal(review.revision, 2); assert.equal(review.sealedRevision, 1); assert.equal(review.unsealed, true);
+  assert.deepEqual(review.files, [{ path: 'base.txt', kind: 'modified', canDiff: true }]);
+  const diff = await fx.views.workerDiff(binding, binder.identity, seal.id, 'base.txt');
+  assert.equal(diff.before, '\ufefforiginal'); assert.equal(diff.after, 'sealed');
+  assert.equal(await fs.readFile(path.join(fx.root, 'base.txt'), 'utf8'), '\ufefforiginal');
+  await assert.rejects(fx.views.workerDiff(binding, { ...binder.identity, workerId: id32('another-worker') }, seal.id, 'base.txt'));
+});

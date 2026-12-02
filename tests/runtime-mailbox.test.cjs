@@ -776,7 +776,7 @@ test('a valid policy still delivers peer mail to standalone read-only and worksp
   policy.allowWrite = true;
   const writer = unpack(await broker.invoke(root, 'subagent_spawn', { requestId: 'solo-write', task: 'write work', ownerId: OWNER, permission: 'workspace-write' }));
   await done(broker, root, writer.id);
-  const withWriter = teamOf(await call(broker, root, 'subagent_team_update', { ownerId: OWNER, requestId: 'valid-members-write', teamId: team.id, expectedRevision: withReadOnly.revision, addMembers: [writer.id] }));
+  teamOf(await call(broker, root, 'subagent_team_update', { ownerId: OWNER, requestId: 'valid-members-write', teamId: team.id, expectedRevision: withReadOnly.revision, addMembers: [writer.id] }));
   const secondTask = taskOf(await call(broker, root, 'subagent_task_create', { ownerId: OWNER, requestId: 'valid-task-write', teamId: team.id, title: 'Write task', description: '' }));
   const secondNotice = entity(await call(broker, root, 'subagent_mailbox_send', sendArgs(team.id, secondTask.id, { requestId: 'valid-notice-write', recipients: [writer.id] })), 'message');
 

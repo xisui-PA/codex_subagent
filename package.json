@@ -2,7 +2,7 @@
   "name": "codex-subagent",
   "displayName": "Codex Subagent",
   "description": "Persistent BYOK worker agents for Codex, using VS Code language models through MCP.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "xisui-pa",
   "icon": "media/icon.png",
   "repository": {
@@ -435,13 +435,13 @@
               }
             }
           },
-          "description": "The sole enabled-model source: each key is an exact VS Code model ID that is enabled for workers, and the value is that model's policy. Entry order is the automatic-selection priority. Enabling a model through 'Codex Subagent: Enable Model' adds its exact ID here (User settings only); disabling removes it. Manual User Settings edits take effect immediately. Workspace settings never enable or expand models. An explicit subagent_spawn model must match a key exactly (no name/vendor aliases). An empty object means no models are enabled: workers, tools and inference are unavailable until at least one model is enabled. This pool is the sole enabled-model and per-model permission/tuning source; the opt-in resources settings add explicit aggregate budgets across roots and hosts; omitted numSessions/maxToolRounds/turnTimeoutSeconds/autoCompact use built-in defaults 1/40/600/true."
+          "description": "The sole enabled-model source: each key is an exact VS Code model ID that is enabled for workers, and the value is that model's policy. Entry order is the automatic-selection priority. Enabling a model through 'Codex Subagent: Enable Model' adds its exact ID here (User settings only); disabling removes it. Manual User Settings edits take effect immediately. Workspace settings never enable or expand models. An explicit subagent_spawn model must match a key exactly (no name/vendor aliases). An empty object means no models are enabled: workers, tools and inference are unavailable until at least one model is enabled. This pool is the sole enabled-model and per-model permission/tuning source; the separately configurable, enabled-by-default resources settings add explicit aggregate budgets across roots and hosts that can be adjusted or disabled in User Settings; omitted numSessions/maxToolRounds/turnTimeoutSeconds/autoCompact use built-in defaults 1/40/600/true."
         },
         "codexSubagent.resources.enabled": {
           "type": "boolean",
-          "default": false,
+          "default": true,
           "scope": "machine",
-          "description": "Opt in to governed isolated create-bind-start. Aggregate limits cover governed workers across all roots, worktrees, stores and extension hosts for this OS user. Legacy spawn and runner per-root reopen settings retain their scope."
+          "description": "Governed isolated create-bind-start. Enabled by default; set false in User Settings to opt out. Aggregate limits cover governed workers across all roots, worktrees, stores and extension hosts for this OS user. Legacy spawn and runner per-root reopen settings retain their scope."
         },
         "codexSubagent.resources.modelCapacity": {
           "type": "integer",
@@ -467,13 +467,13 @@
           "scope": "machine",
           "description": "Aggregate physical runner reservations for governed workers, including setup, approval, import, cleanup and quarantine. Applies live to new grants; existing leases drain."
         },
-        "codexSubagent.resources.storageBytes": {
+        "codexSubagent.resources.storageMB": {
           "type": "integer",
-          "default": 8589934592,
-          "minimum": 67108864,
-          "maximum": 1099511627776,
+          "default": 8192,
+          "minimum": 64,
+          "maximum": 1048576,
           "scope": "machine",
-          "description": "Aggregate conservative retained-store accounting plus in-flight storage reservations. Metadata is included. A materialized governed runner reserves 1 GiB. User OS shell writes are not a disk quota."
+          "description": "Aggregate storage ceiling in mebibytes (MB): one unit is exactly 1048576 bytes (1 MiB). Covers conservative retained-store accounting plus in-flight storage reservations. Metadata is included. A materialized governed runner reserves 1 GiB. User OS shell writes are not a disk quota. Range 64-1048576 MB. Replaces the removed resources.storageBytes user setting; bytes are derived once, as MB x 1048576."
         },
         "codexSubagent.resources.serviceReserve": {
           "type": "integer",
@@ -485,33 +485,33 @@
         },
         "codexSubagent.taskBoard.enabled": {
           "type": "boolean",
-          "default": false,
+          "default": true,
           "scope": "machine",
-          "description": "Opt in to the persistent task board. When false, the host refuses every board MCP call with feature_disabled, workers receive no private board tools, and the Task Board view stays hidden; the tools still appear in MCP discovery. The board stores team, task, dependency, candidate and validation records in this workspace folder: it never dispatches workers, edits files or accepts work on its own. Machine scope, so a checkout cannot enable it."
+          "description": "The persistent task board. Enabled by default; set false in User Settings to opt out. When false, the host refuses every board MCP call with feature_disabled, workers receive no private board tools, and the Task Board view stays hidden; the tools still appear in MCP discovery. The board stores team, task, dependency, candidate and validation records in this workspace folder: it never dispatches workers, edits files or accepts work on its own. Machine scope, so a checkout cannot enable or disable it."
         },
         "codexSubagent.taskBoard.messaging.enabled": {
           "type": "boolean",
-          "default": false,
+          "default": true,
           "scope": "machine",
-          "description": "Opt in to durable team mail over the task board. Requires codexSubagent.taskBoard.enabled and is honored only from User Settings. When false every mailbox MCP call fails with feature_disabled, workers receive no mailbox tools and no mailbox storage is opened; the tools still appear in MCP discovery. Messages are stored for live team members of a team you coordinate and are delivered only to a worker that is already running: nothing is started, resumed, woken or scheduled, no files or board records change, and automatic delivery never acknowledges a message. Machine scope, so a checkout cannot enable it."
+          "description": "Durable team mail over the task board, enabled by default; set false in User Settings to opt out. Requires codexSubagent.taskBoard.enabled and is honored only from User Settings. When false every mailbox MCP call fails with feature_disabled, workers receive no mailbox tools and no mailbox storage is opened; the tools still appear in MCP discovery. Messages are stored for live team members of a team you coordinate and are delivered only to a worker that is already running: nothing is started, resumed, woken or scheduled, no files or board records change, and automatic delivery never acknowledges a message. Machine scope, so a checkout cannot enable or disable it."
         },
         "codexSubagent.isolatedViews.enabled": {
           "type": "boolean",
-          "default": false,
+          "default": true,
           "scope": "machine",
-          "description": "Opt in to shared immutable snapshots and private file overlays for explicitly bound team workers. Requires taskBoard.enabled in User Settings. Bind a stopped owned team member before resuming it; initial unbound turns retain legacy behavior. Shell execution for these workers needs the separate isolatedViews.runners.enabled opt-in; without it, bound run_command fails with isolated_shell_unavailable and never falls back to legacy shell. Disabling this setting preserves private content and permanently marked sessions fail closed. No automatic dispatch or integration."
+          "description": "Shared immutable snapshots and private file overlays for explicitly bound team workers, enabled by default; set false in User Settings to opt out. Requires taskBoard.enabled in User Settings. Bind a stopped owned team member before resuming it; initial unbound turns retain legacy behavior. Shell execution for these workers needs the separate isolatedViews.runners.enabled setting; without it, bound run_command fails with isolated_shell_unavailable and never falls back to legacy shell. Disabling this setting preserves private content and permanently marked sessions fail closed. No automatic dispatch or integration."
         },
         "codexSubagent.isolatedViews.integration.enabled": {
           "type": "boolean",
-          "default": false,
+          "default": true,
           "scope": "machine",
-          "description": "Opt in to coordinator-managed integration attempts. Requires resources.enabled, taskBoard.enabled and isolatedViews.enabled in User Settings. Validation uses the separately enabled isolated runner. Acceptance and application require explicit coordinator decisions."
+          "description": "Coordinator-managed integration attempts, enabled by default; set false in User Settings to opt out. Requires resources.enabled, taskBoard.enabled and isolatedViews.enabled in User Settings. Validation uses the separately enabled isolated runner. Acceptance and application require explicit coordinator decisions."
         },
         "codexSubagent.isolatedViews.runners.enabled": {
           "type": "boolean",
-          "default": false,
+          "default": true,
           "scope": "machine",
-          "description": "Opt in to physical shell execution for explicitly bound isolated workers. Requires taskBoard.enabled and isolatedViews.enabled in User Settings. When false (the default) no new runner execution storage is created, bound run_command keeps failing with isolated_shell_unavailable and nothing falls back to legacy shell or approval; runner results and reconciliation already recorded for this root stay readable and cleanable. When true, a workspace-write worker whose model still allows writes and shell may run a command in a private materialized copy of its exact revision after the normal command approval; changed files are imported into the private overlay only, and the main workspace is untouched. Never a sandbox: the command has this host's real OS access. Machine scope, so a checkout cannot enable it."
+          "description": "Physical shell execution for explicitly bound isolated workers, enabled by default; set false in User Settings to opt out. Requires taskBoard.enabled and isolatedViews.enabled in User Settings. When false no new runner execution storage is created, bound run_command keeps failing with isolated_shell_unavailable and nothing falls back to legacy shell or approval; runner results and reconciliation already recorded for this root stay readable and cleanable. When true, a workspace-write worker whose model still allows writes and shell may run a command in a private materialized copy of its exact revision after the normal command approval; changed files are imported into the private overlay only, and the main workspace is untouched. Never a sandbox: the command has this host's real OS access. Machine scope, so a checkout cannot enable or disable it."
         },
         "codexSubagent.isolatedViews.runners.capacity": {
           "type": "integer",
