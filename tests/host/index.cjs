@@ -7,6 +7,16 @@ const vscode = require('vscode');
 exports.run = async () => {
   const manifest = JSON.parse(await fs.readFile(path.join(process.env.CODEX_TEST_REPOSITORY, 'package.json'), 'utf8'));
   const extensionId = (manifest.publisher + '.' + manifest.name).toLowerCase();
+  assert.equal(manifest.contributes.commands.find(command => command.command === 'codexSubagent.deleteTask')?.title, 'Delete Task');
+  assert.equal(manifest.contributes.commands.find(command => command.command === 'codexSubagent.deleteTeam')?.title, 'Delete Team');
+  const boardMenus = manifest.contributes.menus['view/item/context'];
+  assert.ok(boardMenus.some(entry => entry.command === 'codexSubagent.deleteTask' && entry.when === 'view == codexSubagent.taskBoard && viewItem == boardTask'), 'Task delete menu must target board tasks');
+  assert.ok(boardMenus.some(entry => entry.command === 'codexSubagent.deleteTeam' && entry.when === 'view == codexSubagent.taskBoard && viewItem == boardTeam'), 'Team delete menu must target board teams');
+  assert.equal(manifest.contributes.commands.find(command => command.command === 'codexSubagent.cleanupWorkers')?.title, 'Delete Workers...');
+  assert.equal(manifest.contributes.commands.find(command => command.command === 'codexSubagent.deleteSelectedWorkers')?.title, 'Delete Selected Workers');
+  assert.equal(manifest.contributes.commands.find(command => command.command === 'codexSubagent.deleteGroupWorkers')?.title, 'Delete Workers in This Group...');
+  assert.ok(boardMenus.some(entry => entry.command === 'codexSubagent.deleteSelectedWorkers' && entry.when === 'view == codexSubagent.workers && viewItem =~ /^worker(Running|Completed|Resumable)$/'), 'Selected-worker delete must target explicit worker rows only');
+  assert.ok(boardMenus.some(entry => entry.command === 'codexSubagent.deleteGroupWorkers' && entry.when === 'view == codexSubagent.workers && viewItem == workerGroup'), 'Group delete must target actual parent group rows');
   const extension = vscode.extensions.getExtension(extensionId);
   assert.ok(extension, 'Development extension must be loaded');
   const api = await extension.activate();
@@ -14,7 +24,7 @@ exports.run = async () => {
   const diagnostic = JSON.parse(vscode.window.activeTextEditor.document.getText());
   assert.ok(diagnostic.codexConfig.startsWith(process.env.CODEX_HOME), 'Must use the isolated test config');
   const commands = await vscode.commands.getCommands(true);
-  for (const name of ['setup', 'checkConnection', 'diagnostics', 'retryHost', 'sendMessage', 'resumeWorker', 'cleanupWorkers', 'revokeShellApproval']) { assert.ok(commands.includes('codexSubagent.' + name), name); }
+  for (const name of ['setup', 'checkConnection', 'diagnostics', 'retryHost', 'sendMessage', 'resumeWorker', 'deleteWorker', 'deleteSelectedWorkers', 'deleteGroupWorkers', 'cleanupWorkers', 'revokeShellApproval', 'deleteTask', 'deleteTeam']) { assert.ok(commands.includes('codexSubagent.' + name), name); }
   if (process.env.CODEX_TEST_SCENARIO !== 'workspace') {
     assert.ok(diagnostic.startupError, 'Empty-window diagnostics must remain available');
     await assert.rejects(api.invoke('subagent_health', {}), /trusted|workspace|host/i);
@@ -23,6 +33,83 @@ exports.run = async () => {
     const health = JSON.parse((await api.invoke('subagent_health', {})).content[0].text);
     assert.equal(health.ready, true); assert.ok(health.capabilities.includes('read_file'));
     assert.ok(!health.capabilities.includes('write_file'));
+    // Feature defaults: the manifest declares enabled defaults for all six flags
+    // and the storage ceiling in MB; the isolated host profile starts with no
+    // User override, so the live readers must resolve to those defaults.
+    const declared = manifest.contributes.configuration.properties;
+    const defaultOf = name => declared['codexSubagent.' + name].default;
+    for (const name of ['taskBoard.enabled', 'taskBoard.messaging.enabled', 'isolatedViews.enabled', 'isolatedViews.runners.enabled', 'isolatedViews.integration.enabled', 'resources.enabled']) {
+      assert.equal(defaultOf(name), true, name + ' must declare an enabled default');
+      assert.equal(vscode.workspace.getConfiguration('codexSubagent').get(name), true, name + ' must resolve to its default without a User override');
+    }
+    assert.equal(defaultOf('resources.storageMB'), 8192, 'the storage ceiling is advertised in MB');
+    // Without a User override the board and mail are live: absent means default.
+    assert.equal(health.taskBoard.enabled, true, 'The task board must be enabled by default without a User override');
+    const unknownTeamId = randomUUID().replaceAll('-', '');
+    const boardCall = async (name, args) => JSON.parse((await api.invoke(name, { ownerId: 'host-smoke', ...args })).content[0].text);
+    const mailList = async args => boardCall('subagent_mailbox_list', { teamId: unknownTeamId, ...args });
+    assert.deepEqual((await boardCall('subagent_team_list')).teams, [], 'Board calls must answer by default');
+    assert.equal((await mailList()).error?.code, 'not_found', 'Default-enabled mailbox must reach the live lookup for an unknown team');
+    const boardSetting = vscode.workspace.getConfiguration('codexSubagent');
+    // Explicit User false opts out: the board refuses every call again and the
+    // board flag alone cannot carry mail.
+    await boardSetting.update('taskBoard.enabled', false, vscode.ConfigurationTarget.Global);
+    await boardSetting.update('taskBoard.messaging.enabled', false, vscode.ConfigurationTarget.Global);
+    try {
+      assert.equal(JSON.parse((await api.invoke('subagent_health', {})).content[0].text).taskBoard.enabled, false, 'The explicit User opt-out must reach the host live');
+      assert.match((await boardCall('subagent_team_list')).error.code, /feature_disabled/, 'A User-disabled board must refuse calls');
+      assert.match((await mailList()).error.code, /feature_disabled/, 'A User-disabled mailbox must refuse calls');
+    } finally {
+      await boardSetting.update('taskBoard.enabled', undefined, vscode.ConfigurationTarget.Global);
+    }
+    // Re-enabling the board while mail stays explicitly false proves the child
+    // disable is honored: board calls answer, mail stays refused.
+    assert.equal(JSON.parse((await api.invoke('subagent_health', {})).content[0].text).taskBoard.enabled, true, 'The re-enabled board must reach the host live');
+    assert.deepEqual((await boardCall('subagent_team_list')).teams, [], 'The re-enabled board must answer');
+    assert.match((await mailList()).error.code, /feature_disabled/, 'Mail must stay refused while its own setting is explicitly false');
+    await boardSetting.update('taskBoard.messaging.enabled', undefined, vscode.ConfigurationTarget.Global);
+    assert.equal((await mailList()).error?.code, 'not_found', 'Removing the explicit false restores the default-enabled live mailbox lookup');
+    const boardTeam = await boardCall('subagent_team_create', { requestId: randomUUID(), name: 'Host smoke team', description: 'Host smoke board' });
+    const boardTask = await boardCall('subagent_task_create', { requestId: randomUUID(), teamId: boardTeam.id, title: 'Host smoke task', description: 'Host smoke work', acceptanceCriteria: ['literal <script> criterion'] });
+    await vscode.commands.executeCommand('codexSubagent.openBoardRecord', { workspaceRoot: await fs.realpath(process.env.CODEX_TEST_WORKSPACE), teamId: boardTeam.id, taskId: boardTask.id });
+    const record = vscode.window.activeTextEditor.document;
+    assert.equal(record.uri.scheme, 'codex-task-board-record', 'Full records open through the read-only board scheme');
+    const recordJson = JSON.parse(record.getText());
+    assert.equal(recordJson.task.id, boardTask.id);
+    assert.deepEqual(recordJson.task.acceptanceCriteria, ['literal <script> criterion'], 'Full criteria stay literal in the record');
+    assert.equal(recordJson.task.history.lastSequence >= 1, true, 'The full record keeps its transition history');
+    assert.equal(recordJson.team.coordinatorOwnerId, 'host-smoke', 'The record came from the trusted coordinator identity');
+    // Mail reads live from the User setting: the coordinator reads the fresh team
+    // immediately, with an empty page and the initial cursor.
+    const mailPage = await mailList({ teamId: boardTeam.id });
+    assert.equal(mailPage.error, undefined, 'Mailbox reads must answer live while mail is enabled');
+    assert.equal(mailPage.teamId, boardTeam.id);
+    assert.deepEqual(mailPage.messages, [], 'A freshly created team has no mail');
+    assert.equal(mailPage.nextCursor, 0, 'A fresh mailbox starts at cursor 0');
+    // The flag is honored only from User Settings: a checkout that names it in
+    // its own workspace settings must stay inert while the User value is off.
+    await boardSetting.update('taskBoard.messaging.enabled', false, vscode.ConfigurationTarget.Global);
+    const workspaceSettings = path.join(process.env.CODEX_TEST_WORKSPACE, '.vscode', 'settings.json');
+    await fs.mkdir(path.dirname(workspaceSettings), { recursive: true });
+    await fs.writeFile(workspaceSettings, JSON.stringify({ 'codexSubagent.taskBoard.enabled': true, 'codexSubagent.taskBoard.messaging.enabled': true }));
+    try {
+      assert.match((await mailList({ teamId: boardTeam.id })).error.code, /feature_disabled/, 'A workspace override must not activate mail');
+    } finally {
+      await fs.rm(path.dirname(workspaceSettings), { recursive: true, force: true });
+      await boardSetting.update('taskBoard.messaging.enabled', undefined, vscode.ConfigurationTarget.Global);
+    }
+    // A User-level disable still wins over a repository that names the flag true.
+    await boardSetting.update('taskBoard.enabled', false, vscode.ConfigurationTarget.Global);
+    await fs.mkdir(path.dirname(workspaceSettings), { recursive: true });
+    await fs.writeFile(workspaceSettings, JSON.stringify({ 'codexSubagent.taskBoard.enabled': true }));
+    try {
+      assert.equal(JSON.parse((await api.invoke('subagent_health', {})).content[0].text).taskBoard.enabled, false, 'A repository true must not override the User opt-out');
+      assert.match((await boardCall('subagent_task_get', { id: boardTask.id })).error.code, /feature_disabled/, 'Disabling must refuse board calls again');
+    } finally {
+      await fs.rm(path.dirname(workspaceSettings), { recursive: true, force: true });
+      await boardSetting.update('taskBoard.enabled', undefined, vscode.ConfigurationTarget.Global);
+    }
+    assert.equal(JSON.parse((await api.invoke('subagent_health', {})).content[0].text).taskBoard.enabled, true, 'The isolated profile is back to the default-enabled board');
     await vscode.workspace.getConfiguration('codexSubagent').update('models', { fake: { allowWrite: true } }, vscode.ConfigurationTarget.Global);
     assert.ok(JSON.parse((await api.invoke('subagent_health', {})).content[0].text).capabilities.includes('write_file'));
     await vscode.workspace.getConfiguration('codexSubagent').update('models', {}, vscode.ConfigurationTarget.Global);
@@ -128,11 +215,23 @@ exports.run = async () => {
     const { openText } = require(path.join(process.env.CODEX_TEST_REPOSITORY, '.test-build', 'editor.js'));
     const root = await fs.realpath(process.env.CODEX_TEST_WORKSPACE);
     const formatted = path.join(root, 'saved.txt'); await fs.writeFile(formatted, 'initial');
-    await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(vscode.Uri.file(formatted)));
+    // Compare VS Code identities, never a raw Node path: Uri.fsPath normalizes
+    // Windows drive-letter case, so a realpath string would not match.
+    const formattedUri = vscode.Uri.file(formatted);
+    const formattedDocument = await vscode.workspace.openTextDocument(formattedUri);
+    await vscode.window.showTextDocument(formattedDocument);
+    // The editor may use CRLF; derive the newline once and reuse it everywhere.
+    const newline = formattedDocument.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
+    let participantRuns = 0;
     const participant = vscode.workspace.onWillSaveTextDocument(event => {
-      if (event.document.uri.fsPath === formatted && !event.document.getText().endsWith('\nsave participant')) {
-        event.waitUntil(Promise.resolve([vscode.TextEdit.insert(event.document.positionAt(event.document.getText().length), '\nsave participant')]));
+      if (event.document.uri.toString() !== formattedUri.toString()) {
+        return;
       }
+      if (event.document.getText().endsWith(`${newline}save participant`)) {
+        return;
+      }
+      participantRuns++;
+      event.waitUntil(Promise.resolve([vscode.TextEdit.insert(event.document.positionAt(event.document.getText().length), `${newline}save participant`)]));
     });
     const fake = { id: 'fake', name: 'Fake', vendor: 'test', family: 'test', version: '1', maxInputTokens: 100000 };
     // Use real VS Code response classes with a fake transport. Modern built-in
@@ -161,7 +260,8 @@ exports.run = async () => {
       const waited = unpack(await broker.invoke(root, 'subagent_wait', { ids: [spawned.id], timeoutMs: 5000 }));
       assert.equal(waited.workers[0].state, 'completed');
       const session = await broker.session(root, spawned.id);
-      const expected = 'worker text\nsave participant';
+      const expected = `worker text${newline}save participant`;
+      assert.equal(participantRuns >= 1, true, 'The save participant must actually run');
       assert.equal(await fs.readFile(formatted, 'utf8'), expected);
       assert.equal(JSON.parse(session.messages.find(m => m.parts[0].type === 'result').parts[0].text).hash, hash(expected));
       const snapshot = unpack(await broker.invoke(root, 'ui_change', { id: spawned.id, changeId: session.changes[0].id }));
@@ -170,6 +270,12 @@ exports.run = async () => {
       unpack(await broker.invoke(root, 'ui_revert', { id: spawned.id, changeId: session.changes[0].id }));
       assert.equal(await fs.readFile(formatted, 'utf8'), 'initial');
     } finally { participant.dispose(); await broker.close(); }
+    // The integrated governed parallel workflow in this same real host: the
+    // compiled real broker over real VS Code editor buffers, plus the live
+    // extension API wiring. See tests/host/parallel-workflow.cjs for exactly
+    // which parts are real VS Code APIs and which parts are scripted model
+    // output. Only the MODEL and the fixture-scoped approval POLICY are scripted.
+    await require(path.join(__dirname, 'parallel-workflow.cjs')).run({ api, repository: process.env.CODEX_TEST_REPOSITORY });
   }
   console.log(`HOST_TEST_PASS:${process.env.CODEX_TEST_SCENARIO}`);
 };

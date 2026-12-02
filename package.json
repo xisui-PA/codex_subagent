@@ -2,7 +2,7 @@
   "name": "codex-subagent",
   "displayName": "Codex Subagent",
   "description": "Persistent BYOK worker agents for Codex, using VS Code language models through MCP.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "xisui-pa",
   "icon": "media/icon.png",
   "repository": {
@@ -27,6 +27,12 @@
   "main": "./dist/extension.js",
   "contributes": {
     "commands": [
+      {
+        "command": "codexSubagent.openBoardRecord",
+        "title": "Open Task Board Record",
+        "category": "Codex Subagent",
+        "icon": "$(list-selection)"
+      },
       {
         "command": "codexSubagent.register",
         "title": "Register MCP with Codex",
@@ -66,6 +72,12 @@
       {
         "command": "codexSubagent.refresh",
         "title": "Refresh Workers",
+        "category": "Codex Subagent",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "codexSubagent.refreshBoard",
+        "title": "Refresh Task Board",
         "category": "Codex Subagent",
         "icon": "$(refresh)"
       },
@@ -143,7 +155,19 @@
       },
       {
         "command": "codexSubagent.cleanupWorkers",
-        "title": "Clean Up Saved Workers",
+        "title": "Delete Workers...",
+        "category": "Codex Subagent",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "codexSubagent.deleteSelectedWorkers",
+        "title": "Delete Selected Workers",
+        "category": "Codex Subagent",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "codexSubagent.deleteGroupWorkers",
+        "title": "Delete Workers in This Group...",
         "category": "Codex Subagent",
         "icon": "$(trash)"
       },
@@ -170,6 +194,18 @@
         "title": "Revoke Shell Approval",
         "category": "Codex Subagent",
         "icon": "$(shield)"
+      },
+      {
+        "command": "codexSubagent.deleteTask",
+        "title": "Delete Task",
+        "category": "Codex Subagent",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "codexSubagent.deleteTeam",
+        "title": "Delete Team",
+        "category": "Codex Subagent",
+        "icon": "$(trash)"
       }
     ],
     "viewsContainers": {
@@ -194,6 +230,13 @@
           "name": "Models",
           "icon": "$(hubot)",
           "visibility": "visible"
+        },
+        {
+          "id": "codexSubagent.taskBoard",
+          "name": "Task Board",
+          "icon": "$(list-tree)",
+          "when": "codexSubagent.taskBoardEnabled",
+          "visibility": "visible"
         }
       ]
     },
@@ -211,6 +254,11 @@
     ],
     "menus": {
       "view/title": [
+        {
+          "command": "codexSubagent.refreshBoard",
+          "when": "view == codexSubagent.taskBoard",
+          "group": "navigation"
+        },
         {
           "command": "codexSubagent.newWorker",
           "when": "view == codexSubagent.workers",
@@ -304,6 +352,16 @@
           "group": "actions"
         },
         {
+          "command": "codexSubagent.deleteSelectedWorkers",
+          "when": "view == codexSubagent.workers && viewItem =~ /^worker(Running|Completed|Resumable)$/",
+          "group": "actions"
+        },
+        {
+          "command": "codexSubagent.deleteGroupWorkers",
+          "when": "view == codexSubagent.workers && viewItem == workerGroup",
+          "group": "actions"
+        },
+        {
           "command": "codexSubagent.configureModel",
           "when": "view == codexSubagent.models && viewItem == modelEntry",
           "group": "actions"
@@ -311,6 +369,16 @@
         {
           "command": "codexSubagent.openModelSettings",
           "when": "view == codexSubagent.models",
+          "group": "actions"
+        },
+        {
+          "command": "codexSubagent.deleteTask",
+          "when": "view == codexSubagent.taskBoard && viewItem == boardTask",
+          "group": "actions"
+        },
+        {
+          "command": "codexSubagent.deleteTeam",
+          "when": "view == codexSubagent.taskBoard && viewItem == boardTeam",
           "group": "actions"
         }
       ]
@@ -367,7 +435,99 @@
               }
             }
           },
-          "description": "The sole enabled-model source: each key is an exact VS Code model ID that is enabled for workers, and the value is that model's policy. Entry order is the automatic-selection priority. Enabling a model through 'Codex Subagent: Enable Model' adds its exact ID here (User settings only); disabling removes it. Manual User Settings edits take effect immediately. Workspace settings never enable or expand models. An explicit subagent_spawn model must match a key exactly (no name/vendor aliases). An empty object means no models are enabled: workers, tools and inference are unavailable until at least one model is enabled. This pool is the sole permission and limit configuration source; omitted numSessions/maxToolRounds/turnTimeoutSeconds/autoCompact use built-in defaults 1/40/600/true."
+          "description": "The sole enabled-model source: each key is an exact VS Code model ID that is enabled for workers, and the value is that model's policy. Entry order is the automatic-selection priority. Enabling a model through 'Codex Subagent: Enable Model' adds its exact ID here (User settings only); disabling removes it. Manual User Settings edits take effect immediately. Workspace settings never enable or expand models. An explicit subagent_spawn model must match a key exactly (no name/vendor aliases). An empty object means no models are enabled: workers, tools and inference are unavailable until at least one model is enabled. This pool is the sole enabled-model and per-model permission/tuning source; the separately configurable, enabled-by-default resources settings add explicit aggregate budgets across roots and hosts that can be adjusted or disabled in User Settings; omitted numSessions/maxToolRounds/turnTimeoutSeconds/autoCompact use built-in defaults 1/40/600/true."
+        },
+        "codexSubagent.resources.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "machine",
+          "description": "Governed isolated create-bind-start. Enabled by default; set false in User Settings to opt out. Aggregate limits cover governed workers across all roots, worktrees, stores and extension hosts for this OS user. Legacy spawn and runner per-root reopen settings retain their scope."
+        },
+        "codexSubagent.resources.modelCapacity": {
+          "type": "integer",
+          "default": 8,
+          "minimum": 2,
+          "maximum": 128,
+          "scope": "machine",
+          "description": "Aggregate simultaneous governed inference requests across all models. numSessions continues limiting each exact model within its owning root/session store. One slot is reserved for explicit validation/integration work."
+        },
+        "codexSubagent.resources.runnableCapacity": {
+          "type": "integer",
+          "default": 16,
+          "minimum": 2,
+          "maximum": 256,
+          "scope": "machine",
+          "description": "Aggregate governed inference or non-runner tool effects. Dependency, message, runner and approval waits hold no runnable slot."
+        },
+        "codexSubagent.resources.runnerCapacity": {
+          "type": "integer",
+          "default": 4,
+          "minimum": 2,
+          "maximum": 64,
+          "scope": "machine",
+          "description": "Aggregate physical runner reservations for governed workers, including setup, approval, import, cleanup and quarantine. Applies live to new grants; existing leases drain."
+        },
+        "codexSubagent.resources.storageMB": {
+          "type": "integer",
+          "default": 8192,
+          "minimum": 64,
+          "maximum": 1048576,
+          "scope": "machine",
+          "description": "Aggregate storage ceiling in mebibytes (MB): one unit is exactly 1048576 bytes (1 MiB). Covers conservative retained-store accounting plus in-flight storage reservations. Metadata is included. A materialized governed runner reserves 1 GiB. User OS shell writes are not a disk quota. Range 64-1048576 MB. Replaces the removed resources.storageBytes user setting; bytes are derived once, as MB x 1048576."
+        },
+        "codexSubagent.resources.serviceReserve": {
+          "type": "integer",
+          "default": 1,
+          "minimum": 1,
+          "maximum": 1,
+          "scope": "machine",
+          "description": "One aggregate model, runnable and runner slot is reserved for coordinator-designated validation/integration work."
+        },
+        "codexSubagent.taskBoard.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "machine",
+          "description": "The persistent task board. Enabled by default; set false in User Settings to opt out. When false, the host refuses every board MCP call with feature_disabled, workers receive no private board tools, and the Task Board view stays hidden; the tools still appear in MCP discovery. The board stores team, task, dependency, candidate and validation records in this workspace folder: it never dispatches workers, edits files or accepts work on its own. Machine scope, so a checkout cannot enable or disable it."
+        },
+        "codexSubagent.taskBoard.messaging.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "machine",
+          "description": "Durable team mail over the task board, enabled by default; set false in User Settings to opt out. Requires codexSubagent.taskBoard.enabled and is honored only from User Settings. When false every mailbox MCP call fails with feature_disabled, workers receive no mailbox tools and no mailbox storage is opened; the tools still appear in MCP discovery. Messages are stored for live team members of a team you coordinate and are delivered only to a worker that is already running: nothing is started, resumed, woken or scheduled, no files or board records change, and automatic delivery never acknowledges a message. Machine scope, so a checkout cannot enable or disable it."
+        },
+        "codexSubagent.isolatedViews.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "machine",
+          "description": "Shared immutable snapshots and private file overlays for explicitly bound team workers, enabled by default; set false in User Settings to opt out. Requires taskBoard.enabled in User Settings. Bind a stopped owned team member before resuming it; initial unbound turns retain legacy behavior. Shell execution for these workers needs the separate isolatedViews.runners.enabled setting; without it, bound run_command fails with isolated_shell_unavailable and never falls back to legacy shell. Disabling this setting preserves private content and permanently marked sessions fail closed. No automatic dispatch or integration."
+        },
+        "codexSubagent.isolatedViews.integration.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "machine",
+          "description": "Coordinator-managed integration attempts, enabled by default; set false in User Settings to opt out. Requires resources.enabled, taskBoard.enabled and isolatedViews.enabled in User Settings. Validation uses the separately enabled isolated runner. Acceptance and application require explicit coordinator decisions."
+        },
+        "codexSubagent.isolatedViews.runners.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "machine",
+          "description": "Physical shell execution for explicitly bound isolated workers, enabled by default; set false in User Settings to opt out. Requires taskBoard.enabled and isolatedViews.enabled in User Settings. When false no new runner execution storage is created, bound run_command keeps failing with isolated_shell_unavailable and nothing falls back to legacy shell or approval; runner results and reconciliation already recorded for this root stay readable and cleanable. When true, a workspace-write worker whose model still allows writes and shell may run a command in a private materialized copy of its exact revision after the normal command approval; changed files are imported into the private overlay only, and the main workspace is untouched. Never a sandbox: the command has this host's real OS access. Machine scope, so a checkout cannot enable or disable it."
+        },
+        "codexSubagent.isolatedViews.runners.capacity": {
+          "type": "integer",
+          "default": 2,
+          "minimum": 1,
+          "maximum": 8,
+          "scope": "machine",
+          "description": "Slot count for this canonical workspace root's runner pool (1-8), one pool shared by every window that owns that root's store. A slot is held from materializing the private copy through approval, execution, import and cleanup, so quarantined leases also consume slots. Applies when the pool is opened or the host restarts; a live edit does not rebuild running slots. Machine scope, so a checkout cannot raise it."
+        },
+        "codexSubagent.isolatedViews.runners.maxQueue": {
+          "type": "integer",
+          "default": 32,
+          "minimum": 0,
+          "maximum": 256,
+          "scope": "machine",
+          "description": "Maximum isolated runner requests that may wait for a slot (0-256). Requests queue before the approval prompt, so the queue bounds requested work rather than already-approved commands. Applies when the pool is opened or the host restarts. Machine scope, so a checkout cannot raise it."
         },
         "codexSubagent.notifyOnCompletion": {
           "type": "boolean",
@@ -388,7 +548,7 @@
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "clean": "rm -rf dist",
-    "test": "npm run build && npm run build:test && node --test \"tests/*.test.cjs\"",
+    "test": "npm run build && npm run build:test && node --require ./tests/setup.cjs --test \"tests/*.test.cjs\"",
     "build:test": "tsc -p tsconfig.json --outDir .test-build --sourceMap false",
     "vsix": "vsce package",
     "test:host": "npm run build && npm run build:test && node tests/run-host-tests.cjs"

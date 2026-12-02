@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { planManualIsolated, startManualIsolated } from './manual-startup';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -13,8 +14,20 @@ import { applyEditorChange, openText } from './editor';
 import { WorkerPanel, PanelMessage } from './panel';
 import { eligibleModels, parseModelSettings, poolAllows } from './model-settings';
 import { ModelsTree } from './models-view';
+import { manualBoardDelete } from './board-delete-actions';
+import type { BoardDeleteKind, BoardDeletePorts, BoardDeleteTarget } from './board-delete-actions';
+import {
+  groupWorkerTargets, manualWorkerDelete, workerDeleteChoices, workerDeleteScopeFromNode,
+  workerDeleteTargetFromNode, workerDeleteTargetsFromArgs, workerDeleteTargetsFromSessions,
+  workerGroupChoices, workerGroupKey
+} from './worker-delete-actions';
+import type { WorkerDeleteScope, WorkerDeleteSummary, WorkerDeleteTarget } from './worker-delete-actions';
+import { TaskBoardTree } from './task-board-view';
 import { prepareRuntime, register, repairRegistration } from './registration';
 import { WorkerBroker, unpack } from './runtime';
+import { readResourceConfig, readUserBoolean } from './resource-governor';
+import { readRunnerHostConfig } from './isolated-view-host';
+import type { RunnerHostConfig } from './isolated-view-host';
 import { Mutex } from './storage';
 import { ChangeContent, failure, Message, Model, ModelPolicy, Session, SessionHeader, WorkerError } from './types';
 import { VscodeProvider } from './vscode-provider';
@@ -22,18 +35,32 @@ import { UserModelSettingsCache } from './user-model-settings';
 
 let cleanup: (() => Promise<void>) | undefined;
 interface WorkerNode { kind: 'worker'; session: SessionHeader }
-interface GroupNode { kind: 'group'; id: string; label: string; workers: WorkerNode[] }
+interface GroupNode { kind: 'group'; id: string; label: string; workspaceRoot: string; ownerId?: string; ownerLabel?: string; workers: WorkerNode[] }
 type TreeNode = WorkerNode | GroupNode;
 class WorkerTree implements vscode.TreeDataProvider<TreeNode> {
   private readonly change = new vscode.EventEmitter<void>();
   readonly onDidChangeTreeData = this.change.event;
   sessions: SessionHeader[] = [];
-  refresh(sessions = this.sessions): void {
-    this.sessions = sessions; this.change.fire();
+  refresh(sessions: SessionHeader[]): void {
+    // Keep rows in creation order as workers update, newest first.
+    sessions = [...sessions].sort((a, b) => b.createdAt.localeCompare(a.createdAt)
+      || (a.workspaceRoot || '').localeCompare(b.workspaceRoot || '') || a.id.localeCompare(b.id));
+    // Refresh for status/title changes or structural changes to the tree.
+    // Activity, model and permission updates do not redraw worker rows.
+    const changed = sessions.length !== this.sessions.length || sessions.some((session, index) => {
+      const previous = this.sessions[index];
+      return session.id !== previous.id || session.workspaceRoot !== previous.workspaceRoot
+        || session.ownerId !== previous.ownerId || session.ownerLabel !== previous.ownerLabel
+        || session.title !== previous.title || session.state !== previous.state;
+    });
+    this.sessions = sessions;
+    if (changed) {
+      this.change.fire();
+    }
   }
   getTreeItem(node: TreeNode): vscode.TreeItem {
     if (node.kind === 'group') {
-      const item = new vscode.TreeItem(node.label, vscode.TreeItemCollapsibleState.Expanded); item.id = node.id; item.iconPath = new vscode.ThemeIcon('comment-discussion'); return item;
+      const item = new vscode.TreeItem(node.label, vscode.TreeItemCollapsibleState.Expanded); item.id = node.id; item.contextValue = 'workerGroup'; item.iconPath = new vscode.ThemeIcon('comment-discussion'); return item;
     }
     const s = node.session;
     const item = new vscode.TreeItem(s.title);
@@ -51,9 +78,20 @@ class WorkerTree implements vscode.TreeDataProvider<TreeNode> {
     }
     const groups = new Map<string, GroupNode>();
     for (const s of this.sessions) {
-      const id = `${s.workspaceRoot}:${s.ownerId || 'ungrouped'}`;
+      // Explicit metadata, not the compound row id: an ownerless group and a
+      // real owner whose id is 'ungrouped' stay distinct.
+      const workspaceRoot = s.workspaceRoot || '';
+      const ownerId = s.ownerId || undefined;
+      const id = workerGroupKey(workspaceRoot, ownerId);
       if (!groups.has(id)) {
-        groups.set(id, { kind: 'group', id, label: `${s.ownerLabel || s.ownerId || 'Ungrouped'} · ${path.basename(s.workspaceRoot || 'workspace')}`, workers: [] });
+        groups.set(id, {
+          kind: 'group', id,
+          label: `${s.ownerLabel || ownerId || 'Ungrouped'} · ${path.basename(workspaceRoot || 'workspace')}`,
+          workspaceRoot,
+          ...(ownerId ? { ownerId } : {}),
+          ...(s.ownerLabel ? { ownerLabel: s.ownerLabel } : {}),
+          workers: []
+        });
       }
       groups.get(id)!.workers.push({ kind: 'worker', session: s });
     }
@@ -80,9 +118,67 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
     void vscode.commands.executeCommand('setContext', 'codexSubagent.modelsEmpty', models.pool.empty);
   };
   syncModels();
+  // Retain the Workers view handle: a Command Palette call passes no tree
+  // arguments, so only the live view knows its current selection.
+  const workersView = vscode.window.createTreeView('codexSubagent.workers', { treeDataProvider: tree, canSelectMany: true });
   context.subscriptions.push(log, tree, models, status,
-    vscode.window.registerTreeDataProvider('codexSubagent.workers', tree),
+    workersView,
     vscode.window.createTreeView('codexSubagent.models', { treeDataProvider: models, dragAndDropController: models, canSelectMany: true }));
+  // Task board: read-only records, driven only by the User-level setting.
+  // Every feature flag below is inspect().globalValue with the DOCUMENTED
+  // DEFAULT as its fallback: the effective value could come from a repository,
+  // and a checkout must never enable or disable these features for the user.
+  // An absent User setting therefore uses package.json's default (enabled);
+  // only an explicit User `false` opts out, and any read exception fails closed.
+  const trusted = (key: string, fallback: boolean): boolean => {
+    try {
+      return readUserBoolean(k => vscode.workspace.getConfiguration('codexSubagent').inspect(k), key, fallback);
+    } catch {
+      return false;
+    }
+  };
+  const boardTree = new TaskBoardTree();
+  const boardEnabled = (): boolean => trusted('taskBoard.enabled', true);
+  /**
+   * Durable team mail is a narrower gate: the machine-level
+   * taskBoard.messaging.enabled flag, honored only from User Settings and only
+   * while the board itself is enabled. The runtime re-reads it on every call, so
+   * toggling it needs no host restart and never interrupts a worker.
+   */
+  const messagingEnabled = (): boolean =>
+    boardEnabled() && trusted('taskBoard.messaging.enabled', true);
+  const isolatedViewsEnabled = (): boolean => trusted('isolatedViews.enabled', true);
+  const integrationEnabled = (): boolean => trusted('isolatedViews.integration.enabled', true);
+  const resourcesEnabled = (): boolean => trusted('resources.enabled', true);
+  // Physical runners: User level only, exactly like the flags above. The shared
+  // reader inspects globalValue exclusively, so a repository value can never
+  // enable execution or widen the slot/queue bounds of a checkout.
+  const runnerHostConfig = (): RunnerHostConfig => {
+    try {
+      return readRunnerHostConfig(key => vscode.workspace.getConfiguration('codexSubagent').inspect(key));
+    } catch {
+      return { enabled: false, capacity: 2, maxQueue: 32 };
+    }
+  };
+  const syncBoardContext = (): void => {
+    void vscode.commands.executeCommand('setContext', 'codexSubagent.taskBoardEnabled', boardEnabled());
+  };
+  // Board rows are bounded host summaries. Failures stay in the log and clear the
+  // view; they never touch the workers tree or its status bar item.
+  const refreshBoard = async (): Promise<void> => {
+    if (!broker || !alive || !boardEnabled()) {
+      boardTree.refresh([]);
+      return;
+    }
+    try {
+      boardTree.refresh(await broker.boardStatus());
+    } catch (error) {
+      log.appendLine(`Task board: ${failure(error).message}`);
+      boardTree.refresh([]);
+    }
+  };
+  syncBoardContext();
+  context.subscriptions.push(boardTree, vscode.window.registerTreeDataProvider('codexSubagent.taskBoard', boardTree));
   const approvals = new CommandApprovals();
   context.subscriptions.push(approvals);
   const registry = path.join(context.globalStorageUri.fsPath, 'bridges');
@@ -130,6 +226,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
   const configuredPoolAllows = (field: 'allowWrite' | 'allowShell'): boolean => poolAllows(configuredPool(), field);
   const refresh = async (): Promise<void> => {
     if (!broker || refreshing || !alive) {
+      if (!broker || !alive) {
+        boardTree.refresh([]);
+      }
       return;
     }
     refreshing = true;
@@ -189,6 +288,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
           entry.panel.error(failure(error).message);
         }
       }
+      // Isolated from worker refresh: a board failure never changes worker status.
+      await refreshBoard();
     } catch (error) {
       status.text = '$(warning) Workers'; status.tooltip = failure(error).message; log.appendLine(`Host refresh: ${failure(error).message}`);
     } finally {
@@ -205,13 +306,26 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
     }
     if (!vscode.workspace.isTrusted || !roots().length || roots().length !== vscode.workspace.workspaceFolders?.length) {
       startupError = 'Open a trusted filesystem workspace to run workers. Setup, logs and diagnostics remain available.';
-      status.tooltip = startupError; tree.refresh([]); return;
+      status.tooltip = startupError; tree.refresh([]); boardTree.refresh([]); return;
     }
     try {
       const realRoots = await Promise.all(roots().map(root => fs.realpath(root)));
       const identity = vscode.workspace.workspaceFile ? `workspace:${vscode.workspace.workspaceFile.toString()}` : `folder:${realRoots[0]}`;
       const next = new WorkerBroker({
         storage: context.globalStorageUri.fsPath, registry, roots: realRoots, identity, provider,
+        taskBoardEnabled: boardEnabled,
+        messagingEnabled,
+        isolatedViewsEnabled,
+        integrationEnabled,
+        runners: runnerHostConfig,
+        resourcesEnabled,
+        resources: () => readResourceConfig(key => vscode.workspace.getConfiguration('codexSubagent').inspect(key)),
+        openDocuments: () => vscode.workspace.textDocuments.filter(document => document.isDirty
+          && (document.uri.scheme === 'file' || (document.isUntitled && path.isAbsolute(document.uri.fsPath))))
+          .map(document => ({ path: document.uri.fsPath, text: document.getText(), version: document.version })),
+        publicationDocuments: () => vscode.workspace.textDocuments.filter(document =>
+          document.uri.scheme === 'file' || (document.isUntitled && path.isAbsolute(document.uri.fsPath)))
+          .map(document => ({ path: document.uri.fsPath, text: '', version: document.version })),
         settings: () => ({
           ...defaults,
           models: modelPool()
@@ -223,7 +337,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
           canWrite: () => configuredPoolAllows('allowWrite'),
           allowShell: () => configuredPoolAllows('allowShell'),
           readOpenText: file => openText(file)?.getText(), applyChange: applyEditorChange,
-          approveCommand: async (text, cwd, signal, workspaceRoot) => approvals.request(text, cwd, signal, workspaceRoot)
+          approveCommand: async (text, cwd, signal, workspaceRoot, context) => approvals.request(text, cwd, signal, workspaceRoot, context)
         }, onChange: () => {
           void refresh();
         }, onError: message => report(new WorkerError('checkpoint_failed', message))
@@ -238,6 +352,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
       await refresh();
     } catch (error) {
       startupError = failure(error).message; status.text = '$(warning) Workers'; status.tooltip = startupError; log.appendLine(startupError);
+      boardTree.refresh([]);
     }
   });
   const selected = async (arg?: unknown): Promise<Session | undefined> => {
@@ -280,9 +395,119 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
     await vscode.commands.executeCommand('vscode.diff', before, after, `Worker change: ${path.basename(c.path)}`);
   };
 
+  // Full board records open through a custom read-only scheme: the document
+  // cannot be saved back, so nothing implies editing board data.
+  const boardRecords = new Map<string, string>();
+  context.subscriptions.push(
+    vscode.workspace.registerTextDocumentContentProvider('codex-task-board-record', {
+      provideTextDocumentContent: uri => boardRecords.get(uri.toString()) || ''
+    }),
+    vscode.workspace.onDidCloseTextDocument(document => {
+      if (document.uri.scheme === 'codex-task-board-record') {
+        boardRecords.delete(document.uri.toString());
+      }
+    })
+  );
+  const openRecord = async (target: { workspaceRoot: string; teamId: string; taskId: string }): Promise<void> => {
+    const current = requireBroker();
+    const rows = await current.boardStatus();
+    const canonical = rows.find(row => row.workspaceRoot === target.workspaceRoot)
+      || rows.find(row => path.resolve(row.workspaceRoot) === path.resolve(target.workspaceRoot));
+    const team = canonical?.teams.find(entry => entry.id === target.teamId);
+    if (!canonical || !team) {
+      throw new WorkerError('not_found', 'That board record is no longer on this workspace board. Refresh the Task Board and try again.');
+    }
+    // The coordinator identity comes from the board record itself; UI arguments
+    // never supply an actor.
+    const ownerId = team.coordinatorOwnerId;
+    const teamRecord = unpack(await current.invoke(canonical.workspaceRoot, 'subagent_team_get', { ownerId, id: target.teamId }));
+    const taskRecord = unpack(await current.invoke(canonical.workspaceRoot, 'subagent_task_get', { ownerId, id: target.taskId }));
+    const uri = vscode.Uri.parse(`codex-task-board-record:/${randomUUID()}/task-${target.taskId}.json`);
+    boardRecords.set(uri.toString(), JSON.stringify({ workspaceRoot: canonical.workspaceRoot, team: teamRecord, task: taskRecord }, null, 2));
+    await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(uri), { preview: false });
+  };
+  command('openBoardRecord', async (...args: unknown[]) => {
+    if (!boardEnabled()) {
+      throw new WorkerError('feature_disabled', 'The task board is disabled; enable codexSubagent.taskBoard.enabled in User Settings.');
+    }
+    const [arg] = args;
+    const requested = arg && typeof arg === 'object' ? arg as { workspaceRoot?: unknown; teamId?: unknown; taskId?: unknown } : undefined;
+    const workspaceRoot = typeof requested?.workspaceRoot === 'string' ? requested.workspaceRoot : undefined;
+    const teamId = typeof requested?.teamId === 'string' ? requested.teamId : undefined;
+    const taskId = typeof requested?.taskId === 'string' ? requested.taskId : undefined;
+    if (workspaceRoot && teamId && taskId) {
+      await openRecord({ workspaceRoot, teamId, taskId });
+      return;
+    }
+    // Palette calls carry no ids: offer the tasks the host already summarized.
+    const choices = (await requireBroker().boardStatus())
+      .filter(row => !workspaceRoot || row.workspaceRoot === workspaceRoot)
+      .flatMap(row => row.tasks
+        .filter(task => !teamId || task.teamId === teamId)
+        .map(task => ({ label: task.titlePreview, description: `${task.state} · rev ${task.revision}`, detail: row.workspaceRoot, workspaceRoot: row.workspaceRoot, teamId: task.teamId, taskId: task.id })));
+    if (!choices.length) {
+      void vscode.window.showInformationMessage('No task board records are available. Enable codexSubagent.taskBoard.enabled and create a team and task first.');
+      return;
+    }
+    const choice = await vscode.window.showQuickPick(choices, { title: 'Open a task board record' });
+    if (choice) {
+      await openRecord(choice);
+    }
+  });
+
+  /**
+   * Manual hard deletion of one board record. The helper resolves the node
+   * against a fresh board status, prepares read-only, asks for an explicit modal
+   * confirmation, and sends exactly one strict delete with the host-returned
+   * request id and revision. No actor is ever supplied by this UI, and refresh
+   * touches the board only.
+   */
+  const boardDeletePorts = (kind: BoardDeleteKind): BoardDeletePorts => ({
+    boardStatus: () => requireBroker().boardStatus(),
+    prepare: async (workspaceRoot, input) => unpack(await requireBroker().invoke(workspaceRoot, 'ui_board_delete_prepare', input)),
+    invoke: async (workspaceRoot, name, args) => unpack(await requireBroker().invoke(workspaceRoot, name, args)),
+    confirm: async (message, detail) => await vscode.window.showWarningMessage(message, { modal: true, detail }, 'Delete') === 'Delete',
+    pick: async choices => vscode.window.showQuickPick(choices, {
+      title: kind === 'task' ? 'Delete a task record' : 'Delete a team record',
+      placeHolder: 'Only the board record is removed; no worker, artifact or retained resource is deleted.'
+    }),
+    info: message => {
+      void vscode.window.showInformationMessage(message);
+    },
+    refresh: refreshBoard,
+    seed: () => randomUUID()
+  });
+  const boardDeleteTarget = (arg: unknown): BoardDeleteTarget | undefined => {
+    if (!arg || typeof arg !== 'object') {
+      return undefined;
+    }
+    const value = (arg as { target?: unknown }).target;
+    if (!value || typeof value !== 'object') {
+      return undefined;
+    }
+    const candidate = value as { workspaceRoot?: unknown; teamId?: unknown; taskId?: unknown };
+    if (typeof candidate.workspaceRoot !== 'string' || typeof candidate.teamId !== 'string'
+      || (candidate.taskId !== undefined && typeof candidate.taskId !== 'string')) {
+      return undefined;
+    }
+    return {
+      workspaceRoot: candidate.workspaceRoot, teamId: candidate.teamId,
+      ...(candidate.taskId !== undefined ? { taskId: candidate.taskId } : {})
+    };
+  };
+  const deleteBoard = async (kind: BoardDeleteKind, arg: unknown): Promise<void> => {
+    if (!boardEnabled()) {
+      throw new WorkerError('feature_disabled', 'The task board is disabled; enable codexSubagent.taskBoard.enabled in User Settings.');
+    }
+    await manualBoardDelete(boardDeletePorts(kind), { kind, target: boardDeleteTarget(arg) });
+  };
+  command('deleteTask', async (...args: unknown[]) => deleteBoard('task', args[0]));
+  command('deleteTeam', async (...args: unknown[]) => deleteBoard('team', args[0]));
+
   // Commands are registered before any host startup or model-provider access.
   command('showLog', async () => log.show());
   command('refresh', refresh);
+  command('refreshBoard', refreshBoard);
   command('retryHost', configure);
   command('enableModel', async () => {
     await provider.enable(); broker?.settingsChanged(); await refresh();
@@ -424,6 +649,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
       }
       root = folder.detail;
     }
+    const mode = await vscode.window.showQuickPick([
+      { label: 'Standalone worker', detail: 'Works in the live workspace using the existing worker flow.', isolated: false },
+      { label: 'Isolated worker', detail: 'Shared snapshot, private edits and governed startup; requires User feature settings.', isolated: true }
+    ], { title: 'New worker: workspace mode' });
+    if (!mode) {
+      return;
+    }
     const task = await vscode.window.showInputBox({ title: 'New worker task', prompt: 'Describe the task and supply relevant paths/context.' }); if (!task?.trim()) {
       return;
     }
@@ -446,7 +678,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
     const choice = await vscode.window.showQuickPick(choices, { title: 'Worker model' }); if (!choice) {
       return;
     }
-    const worker = unpack<{ id: string }>(await current.invoke(root, 'subagent_spawn', { requestId: randomUUID(), ownerId: 'manual', ownerLabel: 'Manual tasks', task, permission, ...(choice.model ? { model: choice.model.id } : {}) }));
+    const plan = mode.isolated ? await planManualIsolated(current, root, task, {
+      flags: { board: boardEnabled(), views: isolatedViewsEnabled(), resources: resourcesEnabled() },
+      pick: async (items, title) => vscode.window.showQuickPick(items, { title }),
+      input: async (title, prompt) => vscode.window.showInputBox({ title, prompt }),
+      unavailable: async message => {
+        const selected = await vscode.window.showWarningMessage(message, 'Open User Settings');
+        if (selected) {
+          await vscode.commands.executeCommand('workbench.action.openSettings', '@ext:xisui-pa.codex-subagent');
+        }
+      },
+      dirtyEditors: vscode.workspace.textDocuments.filter(document => document.isDirty).length
+    }) : undefined;
+    if (mode.isolated && !plan) {
+      return;
+    }
+    const worker = plan ? await startManualIsolated(current, root, plan, permission, choice.model?.id)
+      : unpack<{ id: string }>(await current.invoke(root, 'subagent_spawn', { requestId: randomUUID(), ownerId: 'manual', ownerLabel: 'Manual tasks', task, permission, ...(choice.model ? { model: choice.model.id } : {}) }));
     const session = await current.session(root, worker.id); await vscode.commands.executeCommand('codexSubagent.openWorker', { kind: 'worker', session });
   });
   command('openWorker', async arg => {
@@ -482,6 +730,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
       }
       if (message.action === 'discard') {
         await control(latest, 'subagent_discard_queued');
+      }
+      if (message.action === 'privateDiff' && message.submissionId && message.path) {
+        const change = unpack<{ path: string; before: string; after: string }>(await requireBroker().invoke(root, 'ui_private_diff', { id: latest.id, submissionId: message.submissionId, path: message.path }));
+        const before = vscode.Uri.parse(`codex-worker-diff:/${randomUUID()}/${encodeURIComponent(path.basename(change.path))}?before`);
+        const after = vscode.Uri.parse(`codex-worker-diff:/${randomUUID()}/${encodeURIComponent(path.basename(change.path))}?after`);
+        snapshots.set(before.toString(), change.before); snapshots.set(after.toString(), change.after);
+        await vscode.commands.executeCommand('vscode.diff', before, after, `Sealed worker change: ${path.basename(change.path)}`);
       }
       if (message.action === 'diff' && message.changeId) {
         await diff(latest, message.changeId);
@@ -583,20 +838,106 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
       await exportSession(s);
     }
   });
-  command('deleteWorker', async arg => {
-    const s = await selected(arg); if (s && await vscode.window.showWarningMessage(`Delete “${s.title}” and its archived history?`, { modal: true }, 'Delete') === 'Delete') {
-      await control(s, 'subagent_delete');
+  // Manual worker deletion: one confirmation, then a fresh authoritative
+  // session per confirmed target and the existing subagent_delete operation.
+  // The helper never stops, resumes or creates a worker, never touches board
+  // records, and refreshes the trees once at the end.
+  const workerDeletePorts = {
+    session: async (workspaceRoot: string, id: string) => requireBroker().session(workspaceRoot, id),
+    remove: async (workspaceRoot: string, id: string, ownerId: string | undefined): Promise<void> => {
+      unpack(await requireBroker().invoke(workspaceRoot, 'subagent_delete', { id, ...(ownerId ? { ownerId } : {}) }));
+    },
+    confirm: async (message: string, detail: string): Promise<boolean> =>
+      await vscode.window.showWarningMessage(message, { modal: true, detail }, 'Delete') === 'Delete',
+    info: (message: string): void => {
+      void vscode.window.showInformationMessage(message);
+    },
+    refresh
+  };
+  const reportWorkerDelete = (summary: WorkerDeleteSummary): void => {
+    for (const failed of summary.failed) {
+      log.appendLine(`${new Date().toISOString()} Delete worker ${failed.target.id} in ${failed.target.workspaceRoot}: ${failed.code ? `${failed.code}: ` : ''}${failed.message}`);
     }
+  };
+  const workerTarget = (session: Session): WorkerDeleteTarget => ({
+    workspaceRoot: session.workspaceRoot || roots()[0],
+    id: session.id,
+    ...(session.ownerId ? { ownerId: session.ownerId } : {}),
+    ...(session.ownerLabel ? { ownerLabel: session.ownerLabel } : {}),
+    title: session.title,
+    state: session.state
   });
-  command('cleanupWorkers', async () => {
-    const all = (await requireBroker().list()).filter(s => !['running', 'queued'].includes(s.state));
-    const picked = await vscode.window.showQuickPick(all.map(s => ({ label: s.title, description: `${s.state} · ${s.updatedAt.slice(0, 10)}`, session: s })), { title: 'Delete saved workers and archives', canPickMany: true });
-    if (!picked?.length || await vscode.window.showWarningMessage(`Permanently delete ${picked.length} saved workers?`, { modal: true }, 'Delete') !== 'Delete') {
+  const workerGroupScope = async (arg: unknown): Promise<WorkerDeleteScope | undefined> => {
+    const direct = workerDeleteScopeFromNode(arg);
+    if (direct) {
+      return direct;
+    }
+    // Palette or an unusable node: offer fresh explicit groups. Never infer a
+    // group from a label, a stale row id or an arbitrary first worker.
+    const choices = workerGroupChoices(workerDeleteTargetsFromSessions(await requireBroker().list()));
+    if (!choices.length) {
+      void vscode.window.showInformationMessage('No saved worker groups are available to delete.');
+      return undefined;
+    }
+    const choice = await vscode.window.showQuickPick(choices, {
+      title: 'Delete workers in this group',
+      placeHolder: 'Choose an exact workspace and owner group; nothing is deleted until you confirm.'
+    });
+    return choice?.scope;
+  };
+  command('deleteWorker', async (...args: unknown[]) => {
+    const clicked = workerDeleteTargetFromNode(args[0]);
+    let targets: WorkerDeleteTarget[] = clicked ? [clicked] : [];
+    if (!targets.length) {
+      const s = await selected(args[0]); if (!s) {
+        return;
+      }
+      targets = [workerTarget(s)];
+    }
+    reportWorkerDelete(await manualWorkerDelete(workerDeletePorts, { targets }));
+  });
+  command('deleteSelectedWorkers', async (...args: unknown[]) => {
+    // A context menu supplies the clicked node (and its selected nodes); the
+    // Command Palette supplies neither, so only the live Workers view selection
+    // applies. A supplied context never falls back to that selection, and group
+    // or malformed rows still never expand.
+    const targets = args.length
+      ? workerDeleteTargetsFromArgs(args[0], args[1])
+      : workerDeleteTargetsFromArgs(undefined, workersView.selection);
+    if (!targets.length) {
+      void vscode.window.showInformationMessage('Select one or more saved workers in the Codex Workers view. Group rows are never expanded; use Delete Workers in This Group for a parent group.');
       return;
     }
-    for (const choice of picked) {
-      await control(await requireBroker().session(choice.session.workspaceRoot || roots()[0], choice.session.id), 'subagent_delete');
+    reportWorkerDelete(await manualWorkerDelete(workerDeletePorts, { targets }));
+  });
+  command('deleteGroupWorkers', async (...args: unknown[]) => {
+    const scope = await workerGroupScope(args[0]);
+    if (!scope) {
+      return;
     }
+    // Fresh pre-confirmation list restricted to this exact root and owner; the
+    // finite snapshot cannot grow while the confirmation is open.
+    const targets = groupWorkerTargets(workerDeleteTargetsFromSessions(await requireBroker().list()), scope);
+    reportWorkerDelete(await manualWorkerDelete(workerDeletePorts, {
+      targets, scope,
+      unavailableMessage: `No saved workers remain in ${scope.label || scope.ownerId || 'Ungrouped'} (${scope.workspaceRoot}).`
+    }));
+  });
+  command('cleanupWorkers', async () => {
+    const choices = workerDeleteChoices(workerDeleteTargetsFromSessions(await requireBroker().list()));
+    if (!choices.length) {
+      void vscode.window.showInformationMessage('No saved workers are available to delete.');
+      return;
+    }
+    const picked = await vscode.window.showQuickPick(choices, {
+      title: 'Delete saved workers and their archives',
+      placeHolder: 'Select one or more saved workers; running or queued workers are skipped after confirmation.',
+      canPickMany: true, matchOnDescription: true, matchOnDetail: true
+    });
+    if (!picked?.length) {
+      return;
+    }
+    reportWorkerDelete(await manualWorkerDelete(workerDeletePorts, { targets: picked.map(choice => choice.target) }));
   });
   command('revokeShellApproval', async () => {
     const granted = approvals.getGrantedRoots();
@@ -631,6 +972,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<{ invo
       report(error);
     }
     void refresh();
+  }));
+  // A feature toggle change never restarts the broker or reconfigures models and
+  // permissions. Resource changes republish policy; any board-related flag
+  // refreshes only the board context and view, and isolating changes only the
+  // next decision point reads (running workers are never interrupted).
+  context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(event => {
+    if (event.affectsConfiguration('codexSubagent.resources')) {
+      broker?.settingsChanged();
+    }
+    if (!['taskBoard.enabled', 'taskBoard.messaging.enabled', 'isolatedViews.enabled', 'isolatedViews.integration.enabled', 'isolatedViews.runners.enabled']
+      .some(key => event.affectsConfiguration(`codexSubagent.${key}`))) {
+      return;
+    }
+    syncBoardContext();
+    void refreshBoard();
   }));
   try {
     relay = await prepareRuntime(context.globalStorageUri.fsPath, context.asAbsolutePath('dist/relay.js'));

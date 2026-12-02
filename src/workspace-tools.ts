@@ -8,7 +8,7 @@ import { abortable } from './async';
 import { ChangeContent, Session, Tool, WorkerError, WorkspaceTools } from './types';
 
 const schemas = {
-  read_file: z.object({ path: z.string().min(1), offset: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(100_000).default(20_000) }).strict(),
+  read_file: z.object({ path: z.string().min(1), offset: z.number().int().min(0).default(0).describe('Zero-based CHARACTER offset, not a line number. Continue with returned nextOffset.'), limit: z.number().int().min(1).max(100_000).default(20_000).describe('Maximum CHARACTER count, not a line count.') }).strict(),
   list_files: z.object({ path: z.string().default('.'), offset: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(500).default(100) }).strict(),
   search_files: z.object({ query: z.string().min(1).max(1000), path: z.string().default('.'), limit: z.number().int().min(1).max(200).default(50) }).strict(),
   write_file: z.object({ path: z.string().min(1), content: z.string().max(500_000), expectedHash: z.string().regex(/^[a-f0-9]{64}$/).or(z.literal('new')) }).strict(),
@@ -18,6 +18,8 @@ const schemas = {
   rename_file: z.object({ path: z.string().min(1), target: z.string().min(1), expectedHash: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
   run_command: z.object({ command: z.string().min(1).max(4000), path: z.string().default('.'), timeoutMs: z.number().int().min(1000).max(120_000).default(60_000) }).strict()
 };
+export const fileToolSchemas = schemas;
+
 const descriptions: Record<keyof typeof schemas, string> = {
   read_file: 'Read a UTF-8 workspace file in character pages. Returns SHA-256 of the full file for optimistic writes; use nextOffset for more.',
   list_files: 'List a workspace directory (one level), with pagination. Symlinks are not followed.',
@@ -27,16 +29,74 @@ const descriptions: Record<keyof typeof schemas, string> = {
   patch_file: 'Replace exactly one occurrence of oldText with newText in a file, using its current SHA-256 hash. Ambiguous or stale edits fail. Changes are reviewable in VS Code.',
   delete_file: 'Delete a workspace file only if its current hash matches expectedHash. A recoverable before-image is saved for the worker change review.',
   rename_file: 'Rename a workspace file to a new path. Requires its current expectedHash and a nonexistent destination. The parent directory must exist.',
-  run_command: 'Run a shell command only after the user approves it in VS Code, either one-time or for the active workspace session. No Codex sandbox or approval is inherited. Output is bounded; cancelled commands may have partial side effects.'
+  run_command: 'Run a shell command only after the user approves it in VS Code, either one-time or for the active workspace session. Windows uses cmd.exe (ComSpec); other platforms use /bin/sh. No Codex sandbox or approval is inherited. Output is bounded; cancelled commands may have partial side effects.'
 };
 const hash = (text: string): string => createHash('sha256').update(text).digest('hex');
 const skipped = new Set(['node_modules', 'dist', 'build', 'coverage', 'vendor']);
+
+/**
+ * The exact OS launch for one already-approved shell command.
+ *
+ * Windows uses Node's own CMD convention (see `normalizeSpawnArguments`): the
+ * whole command is a SINGLE `/d /s /c` argument wrapped in double quotes, and
+ * `windowsVerbatimArguments` stops Node's C-runtime escaping from prefixing the
+ * command's own quotes with backslashes. Without both, `start "" /b app` reaches
+ * cmd.exe as `start \"\" /b app`, so cmd tries to run a program literally named
+ * `\` and Windows shows a "cannot find" dialog. The approved command is never
+ * split, re-quoted, sanitized or otherwise rewritten: quotes, `&`, `|`, `>` and
+ * `%VAR%` reach cmd exactly as approved. `windowsHide` keeps an accidental
+ * console window from appearing. A `ComSpec` that is not cmd.exe keeps its
+ * previous unquoted form, because `/d /s /c` and this quoting are cmd-specific.
+ */
+export function shellLaunchSpec(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+  comspec: string | undefined = process.env.ComSpec
+): { file: string; args: string[]; options: { detached: boolean; windowsHide?: boolean; windowsVerbatimArguments?: boolean } } {
+  if (platform !== 'win32') {
+    // Unchanged POSIX launch: a detached /bin/sh group.
+    return { file: '/bin/sh', args: ['-c', command], options: { detached: true } };
+  }
+  const file = comspec || 'cmd.exe';
+  if (!/^(?:.*\\)?cmd(?:\.exe)?$/i.test(file)) {
+    return { file, args: ['/d', '/s', '/c', command], options: { detached: false, windowsHide: true } };
+  }
+  return {
+    file,
+    args: ['/d', '/s', '/c', `"${command}"`],
+    options: { detached: false, windowsHide: true, windowsVerbatimArguments: true }
+  };
+}
+
+/**
+ * Immutable, caller-supplied context for a command that runs inside a recorded
+ * isolated view. A trusted caller captures it BEFORE the approval prompt from
+ * the lease and its captured input, never from editable model arguments, so the
+ * reviewed identity (logical project, physical execution root, exact input
+ * revision) is exactly the identity that runs. A legacy workspace command has
+ * no context, and a four-argument approveCommand callback keeps exact legacy
+ * behavior.
+ */
+export interface CommandApprovalContext {
+  readonly kind: 'isolated-runner';
+  readonly executionRoot: string;
+  readonly inputVersion: {
+    readonly snapshotId: string;
+    readonly overlayId: string;
+    readonly revision: number;
+  };
+}
 
 export interface FileToolOptions {
   canWrite: () => boolean;
   allowShell: () => boolean;
   checkDocument?: (file: string) => void;
-  approveCommand?: (command: string, cwd: string, signal: AbortSignal, workspaceRoot: string) => Promise<boolean>;
+  /**
+   * Optional user approval for one shell command. The fifth argument carries
+   * the isolated-runner identity when the caller runs inside a recorded
+   * private view; a four-argument callback keeps exact legacy behavior.
+   */
+  approveCommand?: (command: string, cwd: string, signal: AbortSignal, workspaceRoot: string, context?: CommandApprovalContext) => Promise<boolean>;
   readOpenText?: (file: string) => string | undefined;
   applyChange?: (change: ChangeContent, expectedHash: string) => Promise<void>;
   recordChange?: (session: Session, change: ChangeContent) => Promise<void>;
@@ -369,7 +429,11 @@ export class FileTools implements WorkspaceTools {
   private command(command: string, cwd: string, timeoutMs: number, signal: AbortSignal): Promise<string> {
     return new Promise((resolve, reject) => {
       const windows = process.platform === 'win32';
-      const child = spawn(windows ? (process.env.ComSpec || 'cmd.exe') : '/bin/sh', windows ? ['/d', '/s', '/c', command] : ['-c', command], { cwd, detached: !windows, stdio: ['ignore', 'pipe', 'pipe'] });
+      // The launcher is pure and per-call: an approved command is handed to the
+      // platform shell verbatim, never re-escaped. Confirm/approval ordering above
+      // is unchanged, and this is still the only spawn site.
+      const launch = shellLaunchSpec(command);
+      const child = spawn(launch.file, launch.args, { cwd, ...launch.options, stdio: ['ignore', 'pipe', 'pipe'] });
       let output = '';
       let truncated = false;
       let timedOut = false;
